@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "@dagger.io/telemetry": "^0.0.5",
-    "@opentelemetry/sdk-node": "^0.209.0",
+    "@opentelemetry/sdk-node": "^0.217.0",
     "@types/mocha": "^10.0.10",
     "require-in-the-middle": "^8.0.1"
   },

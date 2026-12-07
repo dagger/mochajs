@@ -1262,10 +1262,10 @@ type E2E {
       messages: ["unnamed tests of test/x.test.js failed", "helper failure"],
     )
     let output = selectedOutput(ws, fixture, ["-l", "--all", "--mochajs-project=a", "--mochajs-test-file=test/x.test.js"])
-    let rows = listedRows(output)
+    let rows = listedRows(output, prefix: ["a", "test/x.test.js"])
     assert(
       rows == ["a|test/x.test.js|*", "a|test/x.test.js|suite foo"] or rows == ["a|test/x.test.js|suite foo", "a|test/x.test.js|*"],
-      "helper keys:\n" + rows.join("\n"),
+      "helper keys:\n" + rows.join("\n") + "\n" + output.split("\n").takeFirst(20).join("\n"),
     )
     null
   }
@@ -1472,12 +1472,14 @@ type E2E {
 
   """
   The rows dagger check -l lists for this module, as project|file|test.
+  Fixed selector columns are supplied by prefix because the CLI omits them.
   """
-  let listedRows(output: String!): [String!]! {
+  let listedRows(output: String!, prefix: [String!]! = []): [String!]! {
     output
       .split("\n")
-      .filter { line => line.hasPrefix("mochajs ") }
-      .map { line => line.replaceMatches(`\s{2,}`, with: "|").split("|").takeFirst(4).dropFirst(1).join("|") }
+      .map { line => line.trimSpace.replaceMatches(`\s{2,}`, with: "|").split("|") }
+      .filter { columns => columns.length + prefix.length == 5 and columns[columns.length - 1]!.hasPrefix("dag+check://") }
+      .map { columns => (prefix + columns.takeFirst(3 - prefix.length)).join("|") }
   }
 
   """
@@ -1504,7 +1506,7 @@ type E2E {
     ]
     assert(
       rows.length == want.length and want.all { key => rows.contains(key) },
-      "listed rows:\n" + rows.join("\n") + "\n" + output.split("\n").takeLast(40).join("\n"),
+      "listed rows:\n" + rows.join("\n") + "\n" + output.split("\n").takeFirst(30).join("\n"),
     )
     let tools = output.split("\n").filter { line =>
       line.contains("withExec") and (

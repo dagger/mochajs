@@ -128,6 +128,16 @@ and shared configs resolve. A project with a `package.json` but no Mocha fails
 and says so; a project with no `package.json` at or above it runs
 `npx mocha`.
 
+In a pnpm workspace, a project's run leaves out the source of the workspace
+packages it does not depend on, so editing one package reruns only the
+projects that use it. A package is kept when the project's package, the
+install root's, or a package they keep names it (in practice, as a
+dependency), or when its `package.json` states no name. To keep another
+package's files, such as a fixture a test reads by relative path, list it in
+the project's dependencies. With npm, Yarn or Bun, or with pnpm configured to
+hoist (`shamefully-hoist`, `node-linker=hoisted`), any package can require a
+sibling it does not declare, so every package is kept.
+
 To print the tests Mocha discovers in a project, which runs
 `mocha --dry-run`, call its `list` function:
 

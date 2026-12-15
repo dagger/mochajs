@@ -1032,6 +1032,9 @@ type MochajsProject {
     let executed = testEnv(ws, grep).withExec(
       mocha(ws, mochaArgs(named, grep, ["--reporter", "json", "--reporter-option", "output=" + reportPath])),
       daggerInDaggerNewSession: true,
+      # Failing tests exit non-zero and the report is read afterwards, so a
+      # run that failed for another reason, such as a saturated machine, is
+      # cached too and replays until the cache is pruned.
       expect: ReturnType.ANY,
       redirectStdout: stdoutPath,
       redirectStderr: stderrPath,
@@ -1479,6 +1482,11 @@ type MochajsProject {
         "YARN_ENABLE_IMMUTABLE_INSTALLS",
         if (has(ws, root, "yarn.lock")) { "true" } else { "false" },
       )
+      # ANY so installFailure can quote the command and its output. The trade:
+      # a failed install is a successful exec, so it is cached and a transient
+      # failure replays until the cache is pruned. A strict exec plus an ANY
+      # one for the message would not help: expect is part of the cache key,
+      # so every successful install would run twice.
       .withExec(installCommand(ws, root), expect: ReturnType.ANY)
   }
 

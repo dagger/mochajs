@@ -397,9 +397,6 @@ type Mochajs {
       .from(baseImageAddress)
       .withMountedCache("/root/.npm", cacheVolume("npm-cache"))
       .withEnvVariable("npm_config_cache", "/root/.npm")
-      # Concurrent Yarn 1 installs corrupt a shared cache.
-      .withMountedCache("/root/.yarn-cache", cacheVolume("yarn-cache"), sharing: CacheSharingMode.LOCKED)
-      .withEnvVariable("YARN_CACHE_FOLDER", "/root/.yarn-cache")
       .withMountedCache("/root/.bun-cache", cacheVolume("bun-cache"))
       .withEnvVariable("BUN_INSTALL_CACHE_DIR", "/root/.bun-cache")
       .withMountedCache("/root/.corepack", cacheVolume("corepack"))
@@ -421,7 +418,12 @@ type Mochajs {
           # anyway, so the install also passes --store-dir.
           .withEnvVariable("pnpm_config_store_dir", "/root/.pnpm-store")
       } else {
+        # Concurrent Yarn 1 installs corrupt a shared cache. A LOCKED mount
+        # serializes every exec that carries it engine-wide, test runs
+        # included, so only Yarn projects get it.
         base
+          .withMountedCache("/root/.yarn-cache", cacheVolume("yarn-cache"), sharing: CacheSharingMode.LOCKED)
+          .withEnvVariable("YARN_CACHE_FOLDER", "/root/.yarn-cache")
       }
       ctr.withExec([
         "sh",

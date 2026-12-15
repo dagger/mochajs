@@ -1,0 +1,3 @@
+# Stored verbatim: libraryFreshCheck compares dist byte for byte with the build,
+# whose tslib banner has CRLF line endings.
+/dist/** -text

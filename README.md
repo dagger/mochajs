@@ -305,6 +305,10 @@ All spans are emitted under tracer name `dagger.io/mocha`.
 - `bun install`
 - `bun run build`
 
+`dist` is committed: the Dagger module loads it as is rather than building it
+for every caller, so commit it with any change to `src`. The e2e
+`libraryFreshCheck` fails when it does not match what `src` builds.
+
 2. Run the sample test:
 
 - `cd tests/hello_world/register_esm`

@@ -560,30 +560,61 @@ type Mochajs {
   }
 
   """
-  The OpenTelemetry instrumentation for Mocha, built from this repository with
-  its runtime dependencies, preloaded from where it is mounted rather than
-  installed into the project.
+  The OpenTelemetry instrumentation for Mocha with its runtime dependencies,
+  preloaded from where it is mounted rather than installed into the project.
+  dist is committed (see libraryStaleness), so no caller runs rollup or
+  installs the build toolchain on first use.
   """
   let library: Directory! {
-    # `tests` holds vendored checkouts that dwarf the library itself
-    let module = currentModule.source.filter(
-      exclude: ["tests", ".dagger", "dist", "node_modules", "helpers", "mochajs.dang"],
-    )
-
     container
       .from(helperImage)
       .withMountedCache("/root/.bun/install/cache", cacheVolume("library-node-modules"))
       .withEnvVariable("BUN_INSTALL_CACHE_DIR", "/root/.bun/install/cache")
-      .withDirectory("/src", module)
+      .withDirectory("/src", currentModule.source.filter(include: ["dist/**", "package.json", "bun.lock"]))
       .withWorkdir("/src")
-      .withExec(["bun", "install"])
-      .withExec(["bun", "run", "build"])
-      .withExec(["rm", "-rf", "node_modules"])
       # Mocha is a peer: the instrumentation patches the project's own, so the
       # library must not bring one.
-      .withExec(["bun", "install", "--production", "--omit=peer"])
+      .withExec(["bun", "install", "--production", "--omit=peer", "--frozen-lockfile"])
       .directory("/src")
       .filter(include: ["dist", "node_modules", "package.json"])
+  }
+
+  """
+  dist built from src, in the same image and from the same files every time,
+  so a correct committed dist matches it byte for byte.
+  """
+  let buildLibrary: Directory! {
+    # Named rather than excluded: with a denylist, every file it does not
+    # mention, such as the README, would make this rebuild.
+    let sources = currentModule.source.filter(
+      include: ["src/**", "package.json", "bun.lock", "rollup.config.mjs", "tsconfig.json", "tsconfig.build.json"],
+    )
+    container
+      .from(helperImage)
+      .withMountedCache("/root/.bun/install/cache", cacheVolume("library-node-modules"))
+      .withEnvVariable("BUN_INSTALL_CACHE_DIR", "/root/.bun/install/cache")
+      .withDirectory("/src", sources)
+      .withWorkdir("/src")
+      .withExec(["bun", "install", "--frozen-lockfile"])
+      .withExec(["bun", "run", "build"])
+      .directory("/src/dist")
+  }
+
+  """
+  Why the committed dist does not match what src builds, or null. The build
+  is reproducible, so any difference means dist was not rebuilt after an edit
+  to src.
+  """
+  libraryStaleness: String {
+    let changed = buildLibrary.changes(from: currentModule.source.directory("dist"))
+    let paths = (changed.addedPaths + changed.modifiedPaths + changed.removedPaths).uniq
+    if (paths.length == 0) {
+      null
+    } else {
+      "the committed dist does not match what src builds; rebuild it with "
+        + "`bun install && bun run build` and commit dist. Differing paths:\n"
+        + paths.map { p => "- " + p }.join("\n")
+    }
   }
 }
 

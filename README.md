@@ -146,8 +146,9 @@ List the current settings and their values with
   dependencies: `npm`, `pnpm`, `yarn`, or `bun`. Empty detects it from the
   `packageManager` field of `package.json`, then from the lockfile, then uses
   npm.
-- `baseImageAddress` (default `node:25-alpine`) is the Node base image tests
-  run in. Pin it to the project's Node version, for example `node:22-alpine`.
+- `baseImageAddress` (default `node:25-alpine`, pinned by digest so cached
+  layers survive the tag moving) is the Node base image tests run in. Pin it
+  to the project's Node version, for example `node:22-alpine`.
   The default is Alpine (musl), so tools that download glibc binaries, such
   as `mongodb-memory-server`, need a Debian-based image.
 - `build` (default `false`) runs the package's build script before testing.

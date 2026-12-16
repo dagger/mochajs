@@ -1,4 +1,7 @@
 dist
 node_modules
+# The instrumentation ships built so no caller builds it on first use. Keep it
+# in step with src: the e2e libraryFreshCheck fails when it drifts.
+!/dist/
 
 .claude

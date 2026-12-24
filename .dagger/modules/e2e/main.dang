@@ -1521,7 +1521,76 @@ type E2E {
   """
   rerunCheck(ws: Workspace!): Void @check {
     let first = rerunSession(ws, "1")
-    let second = rerunSession(ws, "2")
+    assert(mochaRuns(first).length == 3, "Mocha ran " + toString(mochaRuns(first).length) + " times for 3 projects:\n" + first)
+    reran(first, rerunSession(ws, "2"))
+  }
+
+  """
+  The same over a workspace given as a Git ref, as CI's is. Such a workspace
+  is identified by its content, the same in every session, so what the engine
+  keeps of a session can match in the next one.
+  """
+  gitRefRerunCheck(ws: Workspace!): Void @check {
+    let server = rerunServer(ws)
+    # Both sessions need one address, so the server outlives the first.
+    server.start
+    let first = gitRefSession(server, "1")
+    let second = gitRefSession(server, "2")
+    let addresses = (first + second).matchAll(`workspace (git://\S+)`).map { m => m.captures.join("") }.uniq
+    assert(addresses.length == 1, "the sessions did not use one workspace: " + addresses.join(" "))
+    reran(first, second)
+  }
+
+  """
+  A git daemon serving, at /app.git, the rerun fixture with this module in it.
+  """
+  let rerunServer(ws: Workspace!): Service! {
+    let repository = rerunFixture
+      .withDirectory("/mochajs", ws.directory("/", exclude: ["**/node_modules", ".git", ".dagger", "tests"]))
+      .withNewFile("dagger.toml", "[modules.mochajs]\nsource = \"./mochajs\"\nsettings.build = true\n")
+    container
+      .from("alpine:3.23")
+      .withExec(["apk", "add", "--no-cache", "git", "git-daemon"])
+      .withDirectory("/repository", repository)
+      .withExec([
+        "sh",
+        "-c",
+        "cd /repository && git init -q -b main && git add -A && git -c user.name=e2e -c user.email=e2e@localhost commit -qm fixture && git clone -q --bare . /srv/app.git",
+      ])
+      .withExposedPort(9418)
+      .asService(args: ["git", "daemon", "--reuseaddr", "--export-all", "--base-path=/srv", "/srv"])
+  }
+
+  """
+  The output of one dagger check over the served repository. The ref names the
+  server by address: the engine reads it, and a service binding's alias is for
+  the bound container.
+  """
+  let gitRefSession(server: Service!, attempt: String!): String! {
+    let result = container
+      .from("alpine:3.23")
+      .withServiceBinding("git-server", server)
+      .withEnvVariable("NO_COLOR", "1")
+      .withEnvVariable("ATTEMPT", attempt)
+      .withExec(
+        [
+          "sh",
+          "-c",
+          "ref=git://$(getent hosts git-server | cut -d' ' -f1)/app.git#main; echo workspace $ref; exec /dev/.dagger/dagger -W \"$ref\" check -j 1 --progress=plain -vvv",
+        ],
+        expect: ReturnType.ANY,
+        daggerInDaggerNewSession: true,
+      )
+    let output = result.stdout + result.stderr
+    assert(result.exitCode != 0, "the failing tests passed:\n" + output)
+    output
+  }
+
+  """
+  What two sessions over the rerun fixture show when the second ran the failed
+  work again, once, and did not run the passing project.
+  """
+  let reran(first: String!, second: String!): Void {
     ranAgain(first, second, `a ran at (\d+)`)
     ranAgain(first, second, `a loaded at (\d+)`)
     ranAgain(first, second, `c ran at (\d+)`)
@@ -1541,16 +1610,28 @@ type E2E {
       }
       assert(output.contains("�") == false, "a character was cut in two:\n" + output)
     }
-    let ran = mochaRuns(first)
-    assert(ran.length == 3, "Mocha ran " + toString(ran.length) + " times for 3 projects:\n" + first)
-    # The passing project's run is still a span, marked as cached.
-    let again = mochaRuns(second).filter { id =>
-      second.split("\n").any { line =>
-        line.split(":").takeFirst(1).join("").trimSpace == id and line.contains("withExec CACHED")
-      } == false
+    # A failed exec is never kept, so each failing project's run is one failed
+    # span in each session.
+    [first, second].each { output =>
+      let failed = mochaRuns(output).filter { id => mochaEnded(output, id, "ERROR") }
+      assert(failed.length == 2, "Mocha ran " + toString(failed.length) + " times for the 2 failing projects:\n" + output)
     }
-    assert(again.length == 2, "Mocha ran " + toString(again.length) + " times for the 2 failing projects:\n" + second)
+    # The passing project does not run again: its run is cached, or, where the
+    # engine kept its check's result, not asked for.
+    let again = mochaRuns(second).filter { id =>
+      mochaEnded(second, id, "ERROR") == false and mochaEnded(second, id, "CACHED") == false
+    }
+    assert(again.length == 0, "the passing project ran again:\n" + second)
     null
+  }
+
+  """
+  Whether the span of a Mocha run ended this way.
+  """
+  let mochaEnded(output: String!, id: String!, how: String!): Boolean! {
+    output.split("\n").any { line =>
+      line.split(":").takeFirst(1).join("").trimSpace == id and line.contains("withExec " + how)
+    }
   }
 
   """

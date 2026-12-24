@@ -1674,6 +1674,21 @@ type E2E {
   }
 
   """
+  The report indexer, on Node 12, the oldest it claims, given what Mocha runs
+  leave: what a failed run prints stays under the engine's limit whatever the
+  failures, and nothing lost from it reads as a pass.
+  """
+  reportIndexerCheck(ws: Workspace!): Void @check {
+    container
+      .from("node:12-alpine")
+      .withFile("/indexer/report-indexer.cjs", ws.file("/helpers/report-indexer.cjs"))
+      .withFile("/test/report-indexer.cjs", currentModule.source.file("report-indexer.test.cjs"))
+      .withExec(["node", "/test/report-indexer.cjs", "/indexer/report-indexer.cjs"])
+      .sync
+    null
+  }
+
+  """
   The checks dagger check -l --all --format=link lists for this module, as
   project|file|test, read from their links. The spaces of the titles here are
   all that a link escapes.

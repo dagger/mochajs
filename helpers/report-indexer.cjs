@@ -54,7 +54,11 @@ function readReport(file) {
 // The end of a diagnostic, so a result stays small whatever was logged.
 function tail(text, limit = diagnosticLimit) {
   if (text.length <= limit) return text;
-  return "[earlier output omitted; showing diagnostic tail]\n" + text.slice(text.length - limit);
+  let start = text.length - limit;
+  // Not between the two halves of a character two code units long.
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start++;
+  return "[earlier output omitted; showing diagnostic tail]\n" + text.slice(start);
 }
 
 function joinOutput(...parts) {
@@ -74,13 +78,6 @@ function describe(entry) {
 
 function describeAll(entries) {
   return tail(entries.map(describe).join("\n\n"), 2 * diagnosticLimit);
-}
-
-function bounded(failure) {
-  if (failure.length > 3 * diagnosticLimit) {
-    return failure.slice(0, 3 * diagnosticLimit) + cutMarker;
-  }
-  return failure;
 }
 
 const unnamedKey = "*";
@@ -348,8 +345,7 @@ function cut(text, limit) {
 function printedReport(total, failed) {
   const texts = [];
   const positions = new Map();
-  const tests = failed.map(([key, failure]) => {
-    const text = bounded(failure);
+  const tests = failed.map(([key, text]) => {
     if (!positions.has(text)) positions.set(text, texts.push(text) - 1);
     return [...key.split("/").map(Number), positions.get(text)];
   });
@@ -419,7 +415,7 @@ function writeResults(out, results) {
   for (const [key, failure] of results) {
     const file = path.join(out, key);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, bounded(failure));
+    fs.writeFileSync(file, failure);
   }
 }
 

@@ -61,7 +61,7 @@ type E2E {
       run(check)
       "passed"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -83,7 +83,7 @@ type E2E {
       files.test(ws)
       "passed"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -112,7 +112,7 @@ type E2E {
       tests.test(ws)
       "passed"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -617,17 +617,17 @@ type E2E {
     pair.test(ws)
 
     let outside = { pair.get(key: "b").path } rescue {
-      err: Error => "rejected"
+      err: Error! => "rejected"
     }
     assert(outside == "rejected", "get accepted a key outside the subset")
 
     let unknown = { all.subset(keys: ["no/such/project"]).keys.join(","); "accepted" } rescue {
-      err: Error => "rejected"
+      err: Error! => "rejected"
     }
     assert(unknown == "rejected", "subset accepted an unknown key")
 
     let duplicate = { all.subset(keys: ["a", "a"]).keys.join(","); "accepted" } rescue {
-      err: Error => "rejected"
+      err: Error! => "rejected"
     }
     assert(duplicate == "rejected", "subset accepted a duplicate key")
 
@@ -636,7 +636,7 @@ type E2E {
     none.test(ws)
 
     let failure = { all.test(ws); "unexpected success" } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
     assert(failure.contains("- b:"), "projects test did not name the failing project: " + failure)
     assert(failure.contains("- a:") == false, "projects test named a passing project: " + failure)
@@ -886,7 +886,7 @@ type E2E {
       + "    if (process.env.X) { it(\"conditional\", () => {}); }\n"
       + "  });\n"
       + "  [\"a\", \"b\"].forEach((n) => { it(\"each \" + n, () => {}); it(\"fixed\", () => {}); });\n"
-      + "  for (const n of [1]) { it(`loop ${n}`, () => {}); }\n"
+      + "  for (const n of [1]) { it(`loop \${n}`, () => {}); }\n"
       + "  it.skip(\"skipped\", () => {});\n"
       + "  xit(\"pending\");\n"
       + "  context(\"ctx\", () => it(\"arrow\", () => {}));\n"
@@ -1147,7 +1147,7 @@ type E2E {
   calls do not apply dagger check's filtered view of the collections, so
   selection is only exercised through the CLI.
   """
-  let selectedRun(ws: Workspace!, fixture: Directory!, args: [String!]!): Container! {
+  let selectedRun(ws: Workspace!, fixture: Directory!, args: [String!]!, attempt: String! = "", settings: String! = ""): Container! {
     container
       .from("alpine:3.23")
       # Test file discovery searches the workspace on the client, with
@@ -1162,8 +1162,11 @@ type E2E {
       )
       .withDirectory("/work", fixture)
       .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
-      .withNewFile("/work/dagger.toml", "[modules.mochajs]\nsource = \"/source\"\n")
+      .withNewFile("/work/dagger.toml", "[modules.mochajs]\nsource = \"/source\"\n" + settings)
       .withWorkdir("/work")
+      # A finished exec is kept whatever its exit status, so a second session
+      # over the same fixture needs an exec of its own.
+      .withEnvVariable("ATTEMPT", attempt)
       .withExec(
         ["/dev/.dagger/dagger", "check"] + args,
         expect: ReturnType.ANY,
@@ -1262,7 +1265,7 @@ type E2E {
     let runs = mochaRuns(output)
     assert(runs.length == 1, "Mocha ran " + toString(runs.length) + " times for one test")
     let commands = output.split("\n").filter { line =>
-      line.contains("withExec sh /dagger-mocha/timeout.sh") and line.contains("report.json")
+      line.contains("withExec sh /dagger-mocha/run.sh") and line.contains("report.json")
     }
     assert(
       commands.all { line => line.contains("--grep '^(?:(?:suite foo)$)'") and line.contains("test/y.test.js") == false },
@@ -1321,8 +1324,8 @@ type E2E {
       failed: 1,
       messages: ["unnamed tests of test/x.test.js failed", "helper failure"],
     )
-    let output = selectedOutput(ws, fixture, ["-l", "--all", "--mochajs-project=a", "--mochajs-test-file=test/x.test.js"])
-    let rows = listedRows(output, prefix: ["a", "test/x.test.js"])
+    let output = selectedOutput(ws, fixture, ["-l", "--all", "--format=link", "--mochajs-project=a", "--mochajs-test-file=test/x.test.js"])
+    let rows = listedRows(output)
     assert(
       rows == ["a|test/x.test.js|*", "a|test/x.test.js|suite foo"] or rows == ["a|test/x.test.js|suite foo", "a|test/x.test.js|*"],
       "helper keys:\n" + rows.join("\n") + "\n" + output.split("\n").takeFirst(20).join("\n"),
@@ -1505,6 +1508,227 @@ type E2E {
   }
 
   """
+  A failing test, install or build runs again in the next session, as a rerun
+  of its failed check does, while a project that passed is not run again.
+  Failure messages hold the time they were made at: two sessions show different
+  times when the work ran twice, and the same one when the first session's
+  failure was kept. Checks run one at a time, so only the session's kept result
+  can hold a project's checks to one run.
+
+  Project a has a file that throws as it loads, so its files also run one at a
+  time; b passes; c's failures are too long for the report a failed run prints,
+  which cuts them; d's install fails; e's build fails.
+  """
+  rerunCheck(ws: Workspace!): Void @check {
+    let first = rerunSession(ws, "1")
+    assert(mochaRuns(first).length == 3, "Mocha ran " + toString(mochaRuns(first).length) + " times for 3 projects:\n" + first)
+    reran(first, rerunSession(ws, "2"))
+  }
+
+  """
+  The same over a workspace given as a Git ref, as CI's is. Such a workspace
+  is identified by its content, the same in every session, so what the engine
+  keeps of a session can match in the next one.
+  """
+  gitRefRerunCheck(ws: Workspace!): Void @check {
+    let server = rerunServer(ws)
+    # Both sessions need one address, so the server outlives the first.
+    server.start
+    let first = gitRefSession(server, "1")
+    let second = gitRefSession(server, "2")
+    let addresses = (first + second).matchAll(`workspace (git://\S+)`).map { m => m.captures.join("") }.uniq
+    assert(addresses.length == 1, "the sessions did not use one workspace: " + addresses.join(" "))
+    reran(first, second)
+  }
+
+  """
+  A git daemon serving, at /app.git, the rerun fixture with this module in it.
+  """
+  let rerunServer(ws: Workspace!): Service! {
+    let repository = rerunFixture
+      .withDirectory("/mochajs", ws.directory("/", exclude: ["**/node_modules", ".git", ".dagger", "tests"]))
+      .withNewFile("dagger.toml", "[modules.mochajs]\nsource = \"./mochajs\"\nsettings.build = true\n")
+    container
+      .from("alpine:3.23")
+      .withExec(["apk", "add", "--no-cache", "git", "git-daemon"])
+      .withDirectory("/repository", repository)
+      .withExec([
+        "sh",
+        "-c",
+        "cd /repository && git init -q -b main && git add -A && git -c user.name=e2e -c user.email=e2e@localhost commit -qm fixture && git clone -q --bare . /srv/app.git",
+      ])
+      .withExposedPort(9418)
+      .asService(args: ["git", "daemon", "--reuseaddr", "--export-all", "--base-path=/srv", "/srv"])
+  }
+
+  """
+  The output of one dagger check over the served repository. The ref names the
+  server by address: the engine reads it, and a service binding's alias is for
+  the bound container.
+  """
+  let gitRefSession(server: Service!, attempt: String!): String! {
+    let result = container
+      .from("alpine:3.23")
+      .withServiceBinding("git-server", server)
+      .withEnvVariable("NO_COLOR", "1")
+      .withEnvVariable("ATTEMPT", attempt)
+      .withExec(
+        [
+          "sh",
+          "-c",
+          "ref=git://$(getent hosts git-server | cut -d' ' -f1)/app.git#main; echo workspace $ref; exec /dev/.dagger/dagger -W \"$ref\" check -j 1 --progress=plain -vvv",
+        ],
+        expect: ReturnType.ANY,
+        daggerInDaggerNewSession: true,
+      )
+    let output = result.stdout + result.stderr
+    assert(result.exitCode != 0, "the failing tests passed:\n" + output)
+    output
+  }
+
+  """
+  What two sessions over the rerun fixture show when the second ran the failed
+  work again, once, and did not run the passing project.
+  """
+  let reran(first: String!, second: String!): Void {
+    ranAgain(first, second, `a ran at (\d+)`)
+    ranAgain(first, second, `a loaded at (\d+)`)
+    ranAgain(first, second, `c ran at (\d+)`)
+    ranAgain(first, second, `d installed at (\d+)`)
+    ranAgain(first, second, `e built at (\d+)`)
+    [first, second].each { output =>
+      ranOnce(output, `d installed at (\d+)`)
+      ranOnce(output, `e built at (\d+)`)
+      [
+        "test/z.test.js failed on its own",
+        "suite c5 failed",
+        "[remaining diagnostics omitted]",
+        "install failed (npm install, exit 1)",
+        "build failed (npm run build, exit 1)",
+      ].each { message =>
+        assert(output.contains(message), "missing " + message + ":\n" + output)
+      }
+      assert(output.contains("�") == false, "a character was cut in two:\n" + output)
+    }
+    # A failed exec is never kept, so each failing project's run is one failed
+    # span in each session.
+    [first, second].each { output =>
+      let failed = mochaRuns(output).filter { id => mochaEnded(output, id, "ERROR") }
+      assert(failed.length == 2, "Mocha ran " + toString(failed.length) + " times for the 2 failing projects:\n" + output)
+    }
+    # The passing project does not run again: its run is cached, or, where the
+    # engine kept its check's result, not asked for.
+    let again = mochaRuns(second).filter { id =>
+      mochaEnded(second, id, "ERROR") == false and mochaEnded(second, id, "CACHED") == false
+    }
+    assert(again.length == 0, "the passing project ran again:\n" + second)
+    null
+  }
+
+  """
+  Whether the span of a Mocha run ended this way.
+  """
+  let mochaEnded(output: String!, id: String!, how: String!): Boolean! {
+    output.split("\n").any { line =>
+      line.split(":").takeFirst(1).join("").trimSpace == id and line.contains("withExec " + how)
+    }
+  }
+
+  """
+  The test and list functions raise rather than return results, and keep a
+  failure no more than the checks do: called again, they run Mocha again.
+  """
+  plainRerunCheck: Void @check {
+    let ws = selectionProject(
+      directory,
+      "a",
+      ["test/x.test.js"],
+      "process.stderr.write(\"a loaded at \" + Date.now() + \"\\n\");\nprocess.exit(3);\n",
+    ).asWorkspace
+    let project = mochajs.projects(ws).get(key: "a")
+    let tested = testingFailure(project, ws)
+    ranAgain(tested, testingFailure(project, ws), `a loaded at (\d+)`)
+    let listed = listingFailure(project, ws)
+    ranAgain(listed, listingFailure(project, ws), `a loaded at (\d+)`)
+    null
+  }
+
+  let testingFailure(project: MochajsProject!, ws: Workspace!): String! {
+    {
+      project.test(ws)
+      "passed"
+    } rescue {
+      err: Error! => err.message
+    }
+  }
+
+  let listingFailure(project: MochajsProject!, ws: Workspace!): String! {
+    { project.list(ws) } rescue {
+      err: Error! => err.message
+    }
+  }
+
+  let rerunSession(ws: Workspace!, attempt: String!): String! {
+    let result = selectedRun(
+      ws,
+      rerunFixture,
+      ["-j", "1", "--progress=plain", "-vvv"],
+      attempt: attempt,
+      settings: "settings.build = true\n",
+    )
+    let output = result.stdout + result.stderr
+    assert(result.exitCode != 0, "the failing tests passed:\n" + output)
+    output
+  }
+
+  """
+  The time the pattern captures differs between two outputs, so the second ran
+  the work again.
+  """
+  let ranAgain(first: String!, second: String!, at: Regexp!): Void {
+    let before = first.matchAll(at).takeFirst(1).map { m => m.captures.join("") }.join("")
+    let after = second.matchAll(at).takeFirst(1).map { m => m.captures.join("") }.join("")
+    assert(before != "" and after != "", "a failure's time is missing:\n" + first + second)
+    assert(before != after, "the second run shows the first one's failure, from " + before + ":\n" + second)
+  }
+
+  """
+  Every time the pattern captures in output is the same, so the work ran once.
+  """
+  let ranOnce(output: String!, at: Regexp!): Void {
+    let times = output.matchAll(at).map { m => m.captures.join("") }.uniq
+    assert(times.length == 1, "it ran " + toString(times.length) + " times:\n" + output)
+  }
+
+  let rerunFixture: Directory! {
+    let none: [String!]! = []
+    let built = packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"build\": \"true\"}")
+    let long = ["c1", "c2", "c3", "c4", "c5"]
+      .map { name => "  it(\"" + name + "\", () => { assert.fail(\"c ran at \" + Date.now() + \" \" + \"é\".repeat(30000)); });\n" }
+      .join("")
+    let a = selectionProject(directory, "a", none, "")
+      .withNewFile("a/package.json", built)
+      .withNewFile("a/test/x.test.js", suiteFile("  it(\"foo\", () => { assert.fail(\"a ran at \" + Date.now()); });\n  it(\"bar\", () => {});\n"))
+      .withNewFile("a/test/y.test.js", suiteFile(passingTests))
+      .withNewFile("a/test/z.test.js", "throw new Error(\"a loaded at \" + Date.now());\n" + suiteFile("  it(\"never\", () => {});\n"))
+    let b = selectionProject(a, "b", ["test/x.test.js"], suiteFile(passingTests))
+      .withNewFile("b/package.json", built)
+    let c = selectionProject(b, "c", none, "")
+      .withNewFile("c/package.json", built)
+      .withNewFile("c/test/x.test.js", suiteFile(long + "  it(\"ok\", () => {});\n"))
+    let d = selectionProject(c, "d", ["test/x.test.js"], suiteFile(passingTests))
+      .withNewFile(
+        "d/package.json",
+        packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"preinstall\": \"echo d installed at $(node -p 'Date.now()'); exit 1\"}"),
+      )
+    selectionProject(d, "e", ["test/x.test.js"], suiteFile(passingTests))
+      .withNewFile(
+        "e/package.json",
+        packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"build\": \"echo e built at $(node -p 'Date.now()'); exit 1\"}"),
+      )
+  }
+
+  """
   The output of a dagger check run that must pass.
   """
   let selectedOutput(ws: Workspace!, fixture: Directory!, args: [String!]!): String! {
@@ -1523,7 +1747,7 @@ type E2E {
     output
       .split("\n")
       .filter { line =>
-        line.contains("withExec sh /dagger-mocha/timeout.sh")
+        line.contains("withExec sh /dagger-mocha/run.sh")
           and line.contains("output=/dagger-mocha/report.json")
       }
       .map { line => line.split(":").takeFirst(1).join("").trimSpace }
@@ -1531,15 +1755,37 @@ type E2E {
   }
 
   """
-  The rows dagger check -l lists for this module, as project|file|test.
-  Fixed selector columns are supplied by prefix because the CLI omits them.
+  The report indexer, on Node 12, the oldest it claims, given what Mocha runs
+  leave: what a failed run prints stays under the engine's limit whatever the
+  failures, and nothing lost from it reads as a pass.
   """
-  let listedRows(output: String!, prefix: [String!]! = []): [String!]! {
+  reportIndexerCheck(ws: Workspace!): Void @check {
+    container
+      .from("node:12-alpine")
+      .withFile("/indexer/report-indexer.cjs", ws.file("/helpers/report-indexer.cjs"))
+      .withFile("/test/report-indexer.cjs", currentModule.source.file("report-indexer.test.cjs"))
+      .withExec(["node", "/test/report-indexer.cjs", "/indexer/report-indexer.cjs"])
+      .sync
+    null
+  }
+
+  """
+  The checks dagger check -l --all --format=link lists for this module, as
+  project|file|test, read from their links. The spaces of the titles here are
+  all that a link escapes.
+  """
+  let listedRows(output: String!): [String!]! {
+    let prefix = "dag://#MochajsTest.test&"
     output
       .split("\n")
-      .map { line => line.trimSpace.replaceMatches(`\s{2,}`, with: "|").split("|") }
-      .filter { columns => columns.length + prefix.length == 5 and columns[columns.length - 1]!.hasPrefix("dag+check://") }
-      .map { columns => (prefix + columns.takeFirst(3 - prefix.length)).join("|") }
+      .filter { line => line.hasPrefix(prefix) }
+      .map { line =>
+        line.trimPrefix(prefix)
+          .split("&")
+          .map { pair => pair.replaceMatches(`^[^=]*=`, with: "") }
+          .join("|")
+          .replaceMatches(`%20`, with: " ")
+      }
   }
 
   """
@@ -1554,7 +1800,7 @@ type E2E {
         packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"postinstall\": \"exit 3\"}"),
       )
       .withNewFile("b/.mocharc.json", "{\"spec\": }\n")
-    let output = selectedOutput(ws, fixture, ["--progress=plain", "-vvv", "-l", "--all"])
+    let output = selectedOutput(ws, fixture, ["--progress=plain", "-vvv", "-l", "--all", "--format=link"])
     let rows = listedRows(output)
     let want = [
       "a|test/x.test.js|suite foo",

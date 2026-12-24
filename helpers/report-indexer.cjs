@@ -1,39 +1,37 @@
 "use strict";
-// report-indexer reads what one shared Mocha run left in --in and writes a
-// bounded failure message (or an empty passing result) for each selected test,
-// at <out>/<file position>/<key position> in selection.json, whose entries are
-// {file, keys, statics, only}: the selected keys, "*" for the tests the source
-// does not name, every title the source names, and whether the file calls
-// .only. Unless --only-allowed is false (forbidOnly), a .only in any file of a
-// run lets the selected tests it leaves out pass, as Mocha does.
+// report-indexer turns one project's shared Mocha run into a bounded failure
+// message (or an empty passing result) for each selected test, at
+// <results>/<file position>/<key position>. Its selections are {file, keys,
+// statics, only}: the selected keys, "*" for the tests the source does not
+// name, every title the source names, and whether the file calls .only. Unless
+// onlyAllowed is false (forbidOnly), a .only in any file of a run lets the
+// selected tests it leaves out pass, as Mocha does.
 //
-// --mode shared: the project's one run: report.json, stdout.log, stderr.log.
-//   When Mocha stopped while loading the files (no report, an exit that is not
-//   a timeout or a missing mocha), it also writes <out>/aborted, and the module
-//   runs each file alone.
-// --mode each: those, plus each/<position>.json, .log and .code, from running
-//   each selected file alone after an aborted shared run.
+// run <config> <mocha exit code>: the second step of the Mocha exec, in the
+//   project's container, on the project's Node. config is {dir, selections,
+//   onlyAllowed, prefix, timeoutHeader, eachCommand}; dir holds the shared run's
+//   report.json, stdout.log and stderr.log. When Mocha stopped while loading the
+//   files (no report, an exit that is not a timeout or a missing mocha), it runs
+//   each selected file alone with eachCommand. When every selected test passed it
+//   writes the results to <dir>/results and exits 0. Otherwise it prints the
+//   failed results as one bounded JSON report and exits with Mocha's status, or 1
+//   when Mocha exited 0: the engine keeps no failed exec, so a failure is not
+//   replayed, and a failed exec keeps only what it printed.
+// rebuild <config> <selections>: writes the results of a failed exec from that
+//   report. config is {out, exitCode, printed, stderr}.
 //
-// It runs in the module's own pinned image, with no dependency.
+// It has no dependency, and runs on Node 12 or later, and on Bun.
 
-const fs = require("node:fs");
-const path = require("node:path");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const childProcess = require("child_process");
 
 const diagnosticLimit = 32 << 10;
-
-function parseArgs(argv) {
-  const args = {};
-  for (let i = 0; i < argv.length; i += 2) {
-    if (!argv[i].startsWith("--") || i + 1 >= argv.length) {
-      throw new Error("usage: report-indexer --name value ...");
-    }
-    args[argv[i].slice(2)] = argv[i + 1];
-  }
-  for (const name of ["mode", "in", "exit-code", "header", "prefix", "out", "only-allowed"]) {
-    if (args[name] === undefined) throw new Error("missing --" + name);
-  }
-  return args;
-}
+// The engine keeps only the last 100 KiB of a failed exec's stdout, and a report
+// cut at its start does not decode.
+const printLimit = 90 << 10;
+const cutMarker = "\n[remaining diagnostics omitted]\n";
 
 function read(file) {
   try {
@@ -56,7 +54,11 @@ function readReport(file) {
 // The end of a diagnostic, so a result stays small whatever was logged.
 function tail(text, limit = diagnosticLimit) {
   if (text.length <= limit) return text;
-  return "[earlier output omitted; showing diagnostic tail]\n" + text.slice(text.length - limit);
+  let start = text.length - limit;
+  // Not between the two halves of a character two code units long.
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start++;
+  return "[earlier output omitted; showing diagnostic tail]\n" + text.slice(start);
 }
 
 function joinOutput(...parts) {
@@ -76,13 +78,6 @@ function describe(entry) {
 
 function describeAll(entries) {
   return tail(entries.map(describe).join("\n\n"), 2 * diagnosticLimit);
-}
-
-function bounded(failure) {
-  if (failure.length > 3 * diagnosticLimit) {
-    return failure.slice(0, 3 * diagnosticLimit) + "\n[remaining diagnostics omitted]\n";
-  }
-  return failure;
 }
 
 const unnamedKey = "*";
@@ -182,9 +177,11 @@ function fileResults(sel, failures, observed, exitCode, output, roots, only) {
   });
 }
 
-function shared(args, selections, exitCode) {
-  const report = readReport(path.join(args.in, "report.json"));
-  const output = joinOutput(read(path.join(args.in, "stdout.log")), read(path.join(args.in, "stderr.log")));
+// The results of the shared run, and whether it stopped while loading the files.
+function shared(config, exitCode) {
+  const { selections, dir } = config;
+  const report = readReport(path.join(dir, "report.json"));
+  const output = sharedOutput(dir);
   const results = new Map();
   let global = "";
   let aborted = false;
@@ -192,11 +189,11 @@ function shared(args, selections, exitCode) {
     // 124 is the timeout, 127 a missing mocha: running each file alone would
     // only repeat them. Any other exit without a report stopped the loading.
     aborted = exitCode !== 0 && exitCode !== 124 && exitCode !== 127;
-    global = (exitCode === 0 ? "mocha exited 0 without writing its report" : args.header) + "\n" + output;
+    global = (exitCode === 0 ? "mocha exited 0 without writing its report" : header(config, exitCode)) + "\n" + output;
   } else {
-    const run = group(report, args.prefix);
+    const run = group(report, config.prefix);
     const selected = new Set(selections.map((s) => s.file));
-    const only = args["only-allowed"] === "true" && selections.some((s) => s.only);
+    const only = config.onlyAllowed && selections.some((s) => s.only);
     const outside = [...run.failures.keys()].filter((file) => !selected.has(file));
     if (outside.length > 0) {
       global =
@@ -208,7 +205,7 @@ function shared(args, selections, exitCode) {
         output;
     } else if (exitCode !== 0 && run.failureCount === 0) {
       // A timeout after the tests finished, or a crash after the report.
-      global = args.header + "\n" + output;
+      global = header(config, exitCode) + "\n" + output;
     } else {
       selections.forEach((sel, i) => {
         const found = fileResults(
@@ -230,27 +227,74 @@ function shared(args, selections, exitCode) {
   return { results, aborted };
 }
 
-function each(args, selections, exitCode) {
-  const sharedOutput = joinOutput(read(path.join(args.in, "stdout.log")), read(path.join(args.in, "stderr.log")));
+function sharedOutput(dir) {
+  return joinOutput(read(path.join(dir, "stdout.log")), read(path.join(dir, "stderr.log")));
+}
+
+function header(config, exitCode) {
+  return exitCode === 124 ? config.timeoutHeader : "mocha failed (exit " + exitCode + ")";
+}
+
+function remove(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // It was not there.
+  }
+}
+
+// Runs each selected file alone, writing <dir>/each/<position>.json, .log and
+// .code. The files of the shared run are removed first, so none is read as a
+// file's own.
+function runEachAlone(config) {
+  const out = path.join(config.dir, "each");
+  fs.mkdirSync(out, { recursive: true });
+  remove(path.join(config.dir, "report.json"));
+  // Mocha runs under the instrumentation, which this process runs without.
+  const env = Object.assign({}, process.env, { NODE_OPTIONS: process.env.DAGGER_MOCHA_NODE_OPTIONS || "" });
+  delete env.DAGGER_MOCHA_NODE_OPTIONS;
+  const [command, ...args] = config.eachCommand;
+  config.selections.forEach((sel, i) => {
+    const base = path.join(out, String(i));
+    [".json", ".log", ".code"].forEach((suffix) => remove(base + suffix));
+    const log = fs.openSync(base + ".log", "w");
+    const ran = childProcess.spawnSync(
+      command,
+      [...args, "--reporter", "json", "--reporter-option", "output=" + base + ".json", sel.file],
+      { env, stdio: ["ignore", log, log] },
+    );
+    fs.closeSync(log);
+    // As a shell reports them: 127 for a command that did not start, 128 plus
+    // the number of the signal that ended one.
+    let code = ran.status;
+    if (ran.error) code = 127;
+    else if (code === null) code = 128 + os.constants.signals[ran.signal];
+    fs.writeFileSync(base + ".code", String(code));
+  });
+}
+
+function each(config, exitCode) {
+  const { selections, dir } = config;
+  const output = sharedOutput(dir);
   const results = new Map();
   const unloadable = [];
   selections.forEach((sel, i) => {
-    const base = path.join(args.in, "each", String(i));
+    const base = path.join(dir, "each", String(i));
     const code = Number.parseInt((read(base + ".code") || "").trim(), 10);
-    const output = tail((read(base + ".log") || "").trim());
+    const own = tail((read(base + ".log") || "").trim());
     const report = readReport(base + ".json");
     const set = (failures) => failures.forEach((failure, j) => results.set(i + "/" + j, failure));
     if (report === null) {
       unloadable.push(sel.file);
-      const failure = sel.file + " failed on its own, before running a test (mocha exit " + code + ")\n" + output;
+      const failure = sel.file + " failed on its own, before running a test (mocha exit " + code + ")\n" + own;
       set(sel.keys.map(() => failure));
       return;
     }
-    const run = group(report, args.prefix);
+    const run = group(report, config.prefix);
     // Alone, a failure outside the file (a root hook) is still this file's.
     const roots = [...run.failures.entries()].filter(([file]) => file !== sel.file).flatMap(([, list]) => list);
     if (roots.length === 0 && code !== 0 && run.failureCount === 0) {
-      const failure = sel.file + ": mocha failed on its own (exit " + code + ")\n" + output;
+      const failure = sel.file + ": mocha failed on its own (exit " + code + ")\n" + own;
       set(sel.keys.map(() => failure));
       return;
     }
@@ -260,31 +304,122 @@ function each(args, selections, exitCode) {
         run.failures.get(sel.file) || [],
         run.observed.get(sel.file) || new Set(),
         code,
-        output,
+        own,
         roots,
-        args["only-allowed"] === "true" && sel.only,
+        config.onlyAllowed && sel.only,
       ),
     );
   });
   // The shared run stopped for a file that also fails alone and that its
   // output names: that file owns the stop. Otherwise the cause is outside the
   // selected files, and every check sharing the run fails.
-  const named = unloadable.some((file) => sharedOutput.includes(args.prefix + file));
+  const named = unloadable.some((file) => output.includes(config.prefix + file));
   if (!named) {
     const global =
-      args.header +
+      header(config, exitCode) +
       ", loading test files before running any; " +
       (unloadable.length === 0 ? "each selected file loads on its own" : "the cause is not a selected file") +
       "\n" +
-      sharedOutput;
+      output;
     selections.forEach((sel, i) => sel.keys.forEach((_, j) => results.set(i + "/" + j, global)));
   }
-  return { results, aborted: false };
+  return results;
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
-  const selections = JSON.parse(fs.readFileSync(path.join(args.in, "selection.json"), "utf8"));
+// text cut to limit bytes of UTF-8, at a character's boundary, and marked.
+function cut(text, limit) {
+  if (Buffer.byteLength(text) <= limit + cutMarker.length) return text;
+  // No character takes less than a byte, so these hold the first limit bytes.
+  const head = Buffer.from(text.slice(0, limit + 1));
+  let end = Math.min(limit, head.length);
+  while (end > 0 && (head[end] & 0xc0) === 0x80) end--;
+  return head.toString("utf8", 0, end) + cutMarker;
+}
+
+// The report of the failed results, [<file>/<key>, message] pairs among total
+// selected tests, at most printLimit bytes of UTF-8. It is {all} when every
+// selected test failed with one message, and else {texts, failed}, failed
+// listing [file, key, text]. Every failed test is in it: what gives is the
+// texts, cut to the longest length at which the report fits, then left out, and
+// {overflow} when the tests alone do not fit.
+function printedReport(total, failed) {
+  const texts = [];
+  const positions = new Map();
+  const tests = failed.map(([key, text]) => {
+    if (!positions.has(text)) positions.set(text, texts.push(text) - 1);
+    return [...key.split("/").map(Number), positions.get(text)];
+  });
+  const build = (limit) => {
+    const cutTexts = texts.map((text) => cut(text, limit));
+    return failed.length === total && texts.length === 1 ? { all: cutTexts[0] } : { texts: cutTexts, failed: tests };
+  };
+  const fits = (report) => Buffer.byteLength(JSON.stringify(report)) <= printLimit;
+  const fitsAt = (limit) => {
+    // Texts are never shorter than this: a report whose texts alone are over is
+    // not built, as thousands of them add up to hundreds of megabytes.
+    const least = texts.reduce((sum, text) => sum + Math.min(text.length, limit), 0);
+    return least <= printLimit && fits(build(limit));
+  };
+  if (fitsAt(0)) {
+    let low = 0;
+    let high = texts.reduce((max, text) => Math.max(max, Buffer.byteLength(text)), 0);
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fitsAt(middle)) low = middle;
+      else high = middle - 1;
+    }
+    return JSON.stringify(build(low));
+  }
+  const bare = { failed: tests.map(([file, key]) => [file, key]) };
+  return JSON.stringify(fits(bare) ? bare : { overflow: true, count: failed.length, total });
+}
+
+// Every test's key, <file>/<key>, in the selections.
+function allKeys(selections) {
+  return selections.flatMap((sel, i) => sel.keys.map((_, j) => i + "/" + j));
+}
+
+// The results of a printed report, or null when it is not one: a failed exec
+// whose report names no failed test, or a test outside the selections, must not
+// read as passes.
+function fromReport(selections, printed) {
+  let report;
+  try {
+    report = JSON.parse(printed);
+  } catch {
+    return null;
+  }
+  if (report === null || typeof report !== "object") return null;
+  const keys = allKeys(selections);
+  const results = new Map(keys.map((key) => [key, ""]));
+  if (report.overflow === true) {
+    const failure = "too many failed tests to report: " + report.count + " of the " + report.total + " selected failed";
+    keys.forEach((key) => results.set(key, failure));
+  } else if (typeof report.all === "string" && report.all !== "") {
+    keys.forEach((key) => results.set(key, report.all));
+  } else if (Array.isArray(report.failed) && report.failed.length > 0) {
+    for (const test of report.failed) {
+      if (!Array.isArray(test) || !results.has(test[0] + "/" + test[1])) return null;
+      const text = test.length < 3 ? "failed; its diagnostics did not fit the report" : (report.texts || [])[test[2]];
+      if (typeof text !== "string" || text === "") return null;
+      results.set(test[0] + "/" + test[1], text);
+    }
+  } else {
+    return null;
+  }
+  return results;
+}
+
+function writeResults(out, results) {
+  fs.mkdirSync(out, { recursive: true });
+  for (const [key, failure] of results) {
+    const file = path.join(out, key);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, failure);
+  }
+}
+
+function checkSelections(selections) {
   for (const s of selections) {
     if (typeof s.file !== "string" || s.file === "" || !Array.isArray(s.keys) || !Array.isArray(s.statics)) {
       throw new Error("invalid selection " + JSON.stringify(s));
@@ -293,16 +428,48 @@ function main() {
   if (new Set(selections.map((s) => s.file)).size !== selections.length) {
     throw new Error("duplicate selected file");
   }
-  const exitCode = Number.parseInt(args["exit-code"], 10);
-  const { results, aborted } =
-    args.mode === "each" ? each(args, selections, exitCode) : shared(args, selections, exitCode);
-  for (const [key, failure] of results) {
-    const file = path.join(args.out, key);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, bounded(failure));
+}
+
+function run(config, exitCode) {
+  let { results, aborted } = shared(config, exitCode);
+  if (aborted) {
+    runEachAlone(config);
+    results = each(config, exitCode);
   }
-  fs.mkdirSync(args.out, { recursive: true });
-  if (aborted) fs.writeFileSync(path.join(args.out, "aborted"), "");
+  const failed = [...results].filter(([, failure]) => failure !== "");
+  if (failed.length === 0) {
+    writeResults(path.join(config.dir, "results"), results);
+    return 0;
+  }
+  process.stdout.write(printedReport(allKeys(config.selections).length, failed));
+  return exitCode || 1;
+}
+
+function rebuild(config) {
+  const results =
+    fromReport(config.selections, config.printed) ||
+    new Map(
+      allKeys(config.selections).map((key) => [
+        key,
+        "mocha failed (exit " +
+          config.exitCode +
+          "), and the report of its failed tests cannot be read\n" +
+          tail(config.stderr.trim()),
+      ]),
+    );
+  writeResults(config.out, results);
+  return 0;
+}
+
+function main() {
+  const [command, file, argument] = process.argv.slice(2);
+  if (!["run", "rebuild"].includes(command) || argument === undefined) {
+    throw new Error("usage: report-indexer run <config> <mocha exit code> | rebuild <config> <selections>");
+  }
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (command === "rebuild") config.selections = JSON.parse(fs.readFileSync(argument, "utf8"));
+  checkSelections(config.selections);
+  process.exitCode = command === "run" ? run(config, Number.parseInt(argument, 10)) : rebuild(config);
 }
 
 main();

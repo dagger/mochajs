@@ -1324,8 +1324,8 @@ type E2E {
       failed: 1,
       messages: ["unnamed tests of test/x.test.js failed", "helper failure"],
     )
-    let output = selectedOutput(ws, fixture, ["-l", "--all", "--mochajs-project=a", "--mochajs-test-file=test/x.test.js"])
-    let rows = listedRows(output, prefix: ["a", "test/x.test.js"])
+    let output = selectedOutput(ws, fixture, ["-l", "--all", "--format=link", "--mochajs-project=a", "--mochajs-test-file=test/x.test.js"])
+    let rows = listedRows(output)
     assert(
       rows == ["a|test/x.test.js|*", "a|test/x.test.js|suite foo"] or rows == ["a|test/x.test.js|suite foo", "a|test/x.test.js|*"],
       "helper keys:\n" + rows.join("\n") + "\n" + output.split("\n").takeFirst(20).join("\n"),
@@ -1674,15 +1674,22 @@ type E2E {
   }
 
   """
-  The rows dagger check -l lists for this module, as project|file|test.
-  Fixed selector columns are supplied by prefix because the CLI omits them.
+  The checks dagger check -l --all --format=link lists for this module, as
+  project|file|test, read from their links. The spaces of the titles here are
+  all that a link escapes.
   """
-  let listedRows(output: String!, prefix: [String!]! = []): [String!]! {
+  let listedRows(output: String!): [String!]! {
+    let prefix = "dag://#MochajsTest.test&"
     output
       .split("\n")
-      .map { line => line.trimSpace.replaceMatches(`\s{2,}`, with: "|").split("|") }
-      .filter { columns => columns.length + prefix.length == 5 and columns[columns.length - 1]!.hasPrefix("dag+check://") }
-      .map { columns => (prefix + columns.takeFirst(3 - prefix.length)).join("|") }
+      .filter { line => line.hasPrefix(prefix) }
+      .map { line =>
+        line.trimPrefix(prefix)
+          .split("&")
+          .map { pair => pair.replaceMatches(`^[^=]*=`, with: "") }
+          .join("|")
+          .replaceMatches(`%20`, with: " ")
+      }
   }
 
   """
@@ -1697,7 +1704,7 @@ type E2E {
         packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"postinstall\": \"exit 3\"}"),
       )
       .withNewFile("b/.mocharc.json", "{\"spec\": }\n")
-    let output = selectedOutput(ws, fixture, ["--progress=plain", "-vvv", "-l", "--all"])
+    let output = selectedOutput(ws, fixture, ["--progress=plain", "-vvv", "-l", "--all", "--format=link"])
     let rows = listedRows(output)
     let want = [
       "a|test/x.test.js|suite foo",

@@ -12,7 +12,7 @@ everything.
 dagger module install dagger.io/js/mocha
 ```
 
-It needs Dagger `v1.0.0-beta.22` or later, and Mocha 9 to 12 in the project's
+It needs Dagger `v1.0.0-beta.33` or later, and Mocha 9 to 12 in the project's
 `devDependencies`.
 
 ## Run the tests

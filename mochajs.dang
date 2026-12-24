@@ -730,7 +730,7 @@ type MochajsProject {
   let forbidsOnly(ws: Workspace!): Boolean! {
     let text = configText(ws) ?? ""
     let configured = { (YAML.decode(text) :: {{forbidOnly: Boolean}}!).forbidOnly ?? false } rescue {
-      err: Error => false
+      err: Error! => false
     }
     tool.flags.contains("--forbid-only") or configured
   }
@@ -749,7 +749,7 @@ type MochajsProject {
     } else {
       let text = configText(ws) ?? ""
       let configured = { (YAML.decode(text) :: {{ui: String}}!).ui ?? "" } rescue {
-        err: Error => ""
+        err: Error! => ""
       }
       if (configured == "") { "bdd" } else { configured }
     }
@@ -779,9 +779,9 @@ type MochajsProject {
   """
   let userFilter(ws: Workspace!): {{grep: String!, fgrep: String!, invert: Boolean!}}! {
     let text = configText(ws) ?? ""
-    let configGrep = { (YAML.decode(text) :: {{grep: String}}!).grep ?? "" } rescue { err: Error => "" }
-    let configFgrep = { (YAML.decode(text) :: {{fgrep: String}}!).fgrep ?? "" } rescue { err: Error => "" }
-    let configInvert = { (YAML.decode(text) :: {{invert: Boolean}}!).invert ?? false } rescue { err: Error => false }
+    let configGrep = { (YAML.decode(text) :: {{grep: String}}!).grep ?? "" } rescue { err: Error! => "" }
+    let configFgrep = { (YAML.decode(text) :: {{fgrep: String}}!).fgrep ?? "" } rescue { err: Error! => "" }
+    let configInvert = { (YAML.decode(text) :: {{invert: Boolean}}!).invert ?? false } rescue { err: Error! => false }
     let flagGrep = flagValue(["--grep", "-g"])
     let flagFgrep = flagValue(["--fgrep", "-f"])
     let anyFlag = flagGrep != "" or flagFgrep != ""
@@ -804,7 +804,7 @@ type MochajsProject {
       title.contains(filter.fgrep)
     } else if (filter.grep != "") {
       { title.containsMatch(Regexp(filter.grep)) } rescue {
-        err: Error => filter.invert == false
+        err: Error! => filter.invert == false
       }
     } else {
       true
@@ -891,18 +891,18 @@ type MochajsProject {
       null
     } else if (name.hasSuffix(".yaml") or name.hasSuffix(".yml")) {
       { YAML.decode(text ?? "") :: {{}}!; null } rescue {
-        err: Error => "cannot read " + tool.join(path, name) + ": " + err.message
+        err: Error! => "cannot read " + tool.join(path, name) + ": " + err.message
       }
     } else {
       { JSON.decode(text ?? "") :: {{}}!; null } rescue {
-        err: Error => "cannot read " + tool.join(path, name) + ": " + err.message
+        err: Error! => "cannot read " + tool.join(path, name) + ": " + err.message
       }
     }
     if (config != null) {
       config
     } else {
       { testFilePaths(ws); null } rescue {
-        err: Error => "cannot search " + path + " for test files: " + err.message
+        err: Error! => "cannot search " + path + " for test files: " + err.message
       }
     }
   }
@@ -972,7 +972,7 @@ type MochajsProject {
         stepFailure(testExec(ws, grep, command), command, "mocha")
       }
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -1056,7 +1056,7 @@ type MochajsProject {
   raised call is not kept even within the session, so each check would run it
   again.
   """
-  testResults(ws: Workspace!, selection: MochajsTestFiles!): MochajsTestResults! @cache(policy: FunctionCachePolicy.PerSession) {
+  testResults(ws: Workspace!, selection: MochajsTestFiles!): MochajsTestResults! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     if (selection.discoveryError != null) {
       raise "Mocha failed in " + path + ": " + (selection.discoveryError ?? "")
     }
@@ -1375,7 +1375,7 @@ type MochajsProject {
       tool.packageManager
     } else {
       let text = { ws.file("/" + tool.join(root, "package.json")).contents } rescue {
-        err: Error => ""
+        err: Error! => ""
       }
       let declared = if (text.contains("\"packageManager\"")) {
         text.replaceMatches(`(?s)^.*"packageManager"\s*:\s*"([a-zA-Z]+)@.*$`, with: "$1")
@@ -1473,7 +1473,7 @@ type MochajsProject {
     let none: [String!]! = []
     let rel = tool.relativeTo(root, path)
     let settings = ["/" + tool.join(root, ".npmrc"), "/" + tool.join(root, "pnpm-workspace.yaml")]
-      .map { file => { ws.file(file).contents } rescue { err: Error => "" } }
+      .map { file => { ws.file(file).contents } rescue { err: Error! => "" } }
       .join("\n")
     # shamefully-hoist, node-linker=hoisted and the like, in either file and
     # either spelling, let a package require what it does not declare.
@@ -1520,7 +1520,7 @@ type MochajsProject {
   The name a package.json states, or "" when it states none or is not JSON.
   """
   let packageName(text: String!): String! {
-    { (JSON.decode(text) :: {{name: String}}!).name ?? "" } rescue { err: Error => "" }
+    { (JSON.decode(text) :: {{name: String}}!).name ?? "" } rescue { err: Error! => "" }
   }
 
   """
@@ -1570,7 +1570,7 @@ type MochajsProject {
         .filter { f => f != "" and f != "." }
       if (paths.contains("") or paths.contains(".")) { null } else { (paths + bins).uniq }
     } rescue {
-      err: Error => null
+      err: Error! => null
     }
   }
 
@@ -1847,11 +1847,11 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{spec: [String!]}}!
       config.spec
     } rescue {
-      err: Error => {
+      err: Error! => {
         let config = YAML.decode(text) :: {{spec: String}}!
         if (config.spec == null) { null } else { [config.spec ?? ""] }
       } rescue {
-        err: Error => null
+        err: Error! => null
       }
     }
   }
@@ -1865,11 +1865,11 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{extension: [String!]}}!
       config.extension
     } rescue {
-      err: Error => {
+      err: Error! => {
         let config = YAML.decode(text) :: {{extension: String}}!
         if (config.extension == null) { null } else { [config.extension ?? ""] }
       } rescue {
-        err: Error => null
+        err: Error! => null
       }
     }
   }
@@ -1883,11 +1883,11 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{ignore: [String!]}}!
       config.ignore
     } rescue {
-      err: Error => {
+      err: Error! => {
         let config = YAML.decode(text) :: {{ignore: String}}!
         if (config.ignore == null) { null } else { [config.ignore ?? ""] }
       } rescue {
-        err: Error => null
+        err: Error! => null
       }
     }
   }
@@ -1900,7 +1900,7 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{recursive: Boolean}}!
       config.recursive ?? false
     } rescue {
-      err: Error => false
+      err: Error! => false
     }
   }
 }

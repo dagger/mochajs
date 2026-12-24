@@ -61,7 +61,7 @@ type E2E {
       run(check)
       "passed"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -83,7 +83,7 @@ type E2E {
       files.test(ws)
       "passed"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -112,7 +112,7 @@ type E2E {
       tests.test(ws)
       "passed"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -617,17 +617,17 @@ type E2E {
     pair.test(ws)
 
     let outside = { pair.get(key: "b").path } rescue {
-      err: Error => "rejected"
+      err: Error! => "rejected"
     }
     assert(outside == "rejected", "get accepted a key outside the subset")
 
     let unknown = { all.subset(keys: ["no/such/project"]).keys.join(","); "accepted" } rescue {
-      err: Error => "rejected"
+      err: Error! => "rejected"
     }
     assert(unknown == "rejected", "subset accepted an unknown key")
 
     let duplicate = { all.subset(keys: ["a", "a"]).keys.join(","); "accepted" } rescue {
-      err: Error => "rejected"
+      err: Error! => "rejected"
     }
     assert(duplicate == "rejected", "subset accepted a duplicate key")
 
@@ -636,7 +636,7 @@ type E2E {
     none.test(ws)
 
     let failure = { all.test(ws); "unexpected success" } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
     assert(failure.contains("- b:"), "projects test did not name the failing project: " + failure)
     assert(failure.contains("- a:") == false, "projects test named a passing project: " + failure)
@@ -886,7 +886,7 @@ type E2E {
       + "    if (process.env.X) { it(\"conditional\", () => {}); }\n"
       + "  });\n"
       + "  [\"a\", \"b\"].forEach((n) => { it(\"each \" + n, () => {}); it(\"fixed\", () => {}); });\n"
-      + "  for (const n of [1]) { it(`loop ${n}`, () => {}); }\n"
+      + "  for (const n of [1]) { it(`loop \${n}`, () => {}); }\n"
       + "  it.skip(\"skipped\", () => {});\n"
       + "  xit(\"pending\");\n"
       + "  context(\"ctx\", () => it(\"arrow\", () => {}));\n"
@@ -1577,13 +1577,13 @@ type E2E {
       project.test(ws)
       "passed"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
   let listingFailure(project: MochajsProject!, ws: Workspace!): String! {
     { project.list(ws) } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 

@@ -1014,22 +1014,44 @@ type MochajsProject {
   }
 
   """
-  Where the shared run writes Mocha's report and output, and where the run
-  that takes each file alone writes its own.
+  Where the shared run writes Mocha's report and output, and where the indexer,
+  which runs after it in the same exec, writes the results. printedPath takes
+  what the exec prints.
   """
+  let sharedDir: String! = "/dagger-mocha"
   let reportPath: String! = "/dagger-mocha/report.json"
-  let stdoutPath: String! = "/dagger-mocha/stdout.log"
-  let stderrPath: String! = "/dagger-mocha/stderr.log"
-  let eachScriptPath: String! = "/dagger-mocha/each.sh"
-  let eachPath: String! = "/dagger-mocha/each"
+  let indexerPath: String! = "/dagger-mocha/report-indexer.cjs"
+  let runScriptPath: String! = "/dagger-mocha/run.sh"
+  let runConfigPath: String! = "/dagger-mocha/run.json"
+  let resultsPath: String! = "/dagger-mocha/results"
+  let printedPath: String! = "/dagger-mocha/printed.json"
 
   """
-  One Mocha run and report shared by every selected test file of this
-  project. Everything here depends only on the workspace and the selection,
-  never on the check asking, so every check of the project builds the same
-  command and Dagger runs it once.
+  Runs the Mocha command it is given, with its output to files, and then the
+  report indexer on what it left, whose exit status is the script's: 0 only
+  when every selected test passed. The indexer runs without the
+  instrumentation, which NODE_OPTIONS preloads, and gives it back to the Mocha
+  runs it starts itself.
   """
-  let runTests(ws: Workspace!, selection: MochajsTestFiles!): MochajsTestResults! {
+  let runScript: String! =
+    "\"$@\" >/dagger-mocha/stdout.log 2>/dagger-mocha/stderr.log\n"
+      + "code=$?\n"
+      + "DAGGER_MOCHA_NODE_OPTIONS=\"$NODE_OPTIONS\" NODE_OPTIONS= "
+      + "node /dagger-mocha/report-indexer.cjs run /dagger-mocha/run.json \"$code\"\n"
+
+  """
+  The results of the selected tests of this project, from one Mocha run that
+  every check of the project shares: the checks make the same call, and the
+  session keeps its result. A public function, as only a call through the
+  engine is kept.
+
+  Scoped to the session because a run with a failing test is not: its exec
+  fails, which the engine does not keep, and these results are read back from
+  what it printed. Kept past the session, they would replay the failure. A
+  failure of Mocha or of the install is returned, not raised: a raised call is
+  not kept even within the session, so each check would run it again.
+  """
+  testResults(ws: Workspace!, selection: MochajsTestFiles!): MochajsTestResults! @cache(policy: FunctionCachePolicy.PerSession) {
     if (selection.discoveryError != null) {
       raise "Mocha failed in " + path + ": " + (selection.discoveryError ?? "")
     }
@@ -1052,7 +1074,7 @@ type MochajsProject {
     }
     let install = installFailure(ws)
     if (install != null) {
-      raise "Mocha failed in " + path + ": " + (install ?? "")
+      return MochajsTestResults(results: directory, failure: install, selections: selected, project: path)
     }
     let empty: [String!]! = []
     let narrowedTests = discovered.any { s => s.narrowed }
@@ -1061,92 +1083,74 @@ type MochajsProject {
     let whole = selection.narrowed == false and narrowedTests == false
     let files = selected.map { s => s.file }
     let named = if (whole) { empty } else { files }
-    # Every check of the project evaluates this, so titles are only gathered
-    # for the run that needs them.
     let grep = if (narrowedTests) { grepFor(ws, selected) } else { "" }
-    let executed = testEnv(ws, grep).withExec(
-      mocha(ws, mochaArgs(named, grep, ["--reporter", "json", "--reporter-option", "output=" + reportPath])),
-      daggerInDaggerNewSession: true,
-      # Failing tests exit non-zero and the report is read afterwards, so a
-      # run that failed for another reason, such as a saturated machine, is
-      # cached too and replays until the cache is pruned.
-      expect: ReturnType.ANY,
-      redirectStdout: stdoutPath,
-      redirectStderr: stderrPath,
-    )
-    let code = executed.exitCode
-    let shared = executed
-      .directory("/dagger-mocha")
-      .filter(include: ["report.json", "stdout.log", "stderr.log"])
-    # A .only in any file of the run leaves Mocha's other tests out, and
-    # Mocha passes the run; under forbidOnly, Mocha fails it instead.
-    let only = forbidsOnly(ws) == false
-    let first = index(selected, shared, code, "shared", only)
-    # Mocha loads every file before it runs one, so a file that throws while
-    # loading stops the whole run with no report. Only then, run each
-    # selected file alone, in one more shared run, so the file that broke
-    # fails and the others report their own tests.
-    let results = if (first.glob("aborted").length == 0) {
-      first
-    } else {
-      let each = testEnv(ws, grep)
-        .withNewFile(eachScriptPath, eachScript)
-        .withExec(
-          ["sh", eachScriptPath, eachPath] + files + ["--"] + mocha(ws, filesArgs(grep)),
-          daggerInDaggerNewSession: true,
-          expect: ReturnType.ANY,
-        )
-      index(selected, shared.withDirectory("each", each.directory(eachPath)), code, "each", only)
+    let command = ["sh", runScriptPath]
+      + mocha(ws, mochaArgs(named, grep, ["--reporter", "json", "--reporter-option", "output=" + reportPath]))
+    let selections = selected.map { s => {{file: s.file, keys: s.keys, statics: s.statics, only: s.only}} }
+    let config = JSON.encode({{
+      dir: sharedDir,
+      selections: selections,
+      # A .only in any file of the run leaves Mocha's other tests out, and
+      # Mocha passes the run; under forbidOnly, Mocha fails it instead.
+      onlyAllowed: forbidsOnly(ws) == false,
+      prefix: tool.containerPath(path) + "/",
+      timeoutHeader: timeoutFailure("mocha"),
+      # Mocha loads every file before it runs one, so a file that throws while
+      # loading stops the whole run with no report. Only then, the indexer
+      # runs each selected file alone with this, so the file that broke fails
+      # and the others report their own tests.
+      eachCommand: mocha(ws, filesArgs(grep)),
+    }})
+    # The exec fails when a selected test does, and the engine keeps no failed
+    # exec, so the next session runs Mocha again. What it prints is the indexer's
+    # report of the failures, which is not logged: it is redirected.
+    let ran = testEnv(ws, grep)
+      .withFile(indexerPath, tool.reportIndexer)
+      .withNewFile(runScriptPath, runScript)
+      .withNewFile(runConfigPath, config)
+      .withExec(command, daggerInDaggerNewSession: true, redirectStdout: printedPath)
+    let results = {
+      ran.directory(resultsPath).sync
+    } rescue {
+      err: GraphQLError! => {
+        let failed = execError(err, command)
+        if (failed == null) {
+          raise err
+        }
+        rebuiltResults(JSON.encode(selections), failed!.exitCode, failed!.stdout, failed!.stderr)
+      }
     }
-    MochajsTestResults(results: results, selections: selected, project: path)
+    MochajsTestResults(results: results, failure: null, selections: selected, project: path)
   }
 
   """
-  One result per selected test, by the positions of its file and its key in
-  the selection, written by the
-  report indexer in its own pinned image from the run's report and output.
+  The exit code and output of a failed exec, when err is the failure of an exec
+  of command, else null.
   """
-  let index(selected: [MochajsTestSelection!]!, inputs: Directory!, code: Int!, mode: String!, onlyAllowed: Boolean!): Directory! {
-    let header = if (code == 124) {
-      timeoutFailure("mocha")
+  let execError(err: GraphQLError!, command: [String!]!): {{exitCode: Int!, stdout: String!, stderr: String!}} {
+    let ext = JSON.decode(err.extensions) :: {{_type: String, cmd: [String!], exitCode: Int, stdout: String, stderr: String}}!
+    if (ext._type != "EXEC_ERROR" or ext.cmd != command) {
+      null
     } else {
-      "mocha failed (exit " + toString(code) + ")"
+      {{exitCode: ext.exitCode!, stdout: ext.stdout ?? "", stderr: ext.stderr ?? ""}}
     }
+  }
+
+  """
+  The results of a failed run, from what its exec printed: its files were lost
+  with it. One exec of the report indexer, in its pinned image, writes them
+  again, a file for each test by position, whatever the number of tests.
+  """
+  let rebuiltResults(selections: String!, exitCode: Int!, printed: String!, stderr: String!): Directory! {
+    let config = JSON.encode({{out: "/out", exitCode: exitCode, printed: printed, stderr: stderr}})
     container
       .from(tool.helperImage)
       .withFile("/usr/local/lib/report-indexer.cjs", tool.reportIndexer)
-      .withDirectory("/in", inputs)
-      .withNewFile(
-        "/in/selection.json",
-        JSON.encode(selected.map { s => {{file: s.file, keys: s.keys, statics: s.statics, only: s.only}} }),
-      )
-      .withExec([
-        "bun", "/usr/local/lib/report-indexer.cjs",
-        "--mode", mode,
-        "--only-allowed", if (onlyAllowed) { "true" } else { "false" },
-        "--in", "/in",
-        "--exit-code", toString(code),
-        "--header", header,
-        "--prefix", tool.containerPath(path) + "/",
-        "--out", "/out",
-      ])
+      .withNewFile("/in/selections.json", selections)
+      .withNewFile("/in/rebuild.json", config)
+      .withExec(["bun", "/usr/local/lib/report-indexer.cjs", "rebuild", "/in/rebuild.json", "/in/selections.json"])
       .directory("/out")
   }
-
-  """
-  Run each test file named before "--" alone with the command after it,
-  writing <dir>/<position>.json, .log and .code for each.
-  """
-  let eachScript: String! =
-    "out=$1\nshift\nn=0\n"
-      + "while [ \"$1\" != \"--\" ]; do eval \"f_$n=\\$1\"; n=$((n+1)); shift; done\n"
-      + "shift\nmkdir -p \"$out\"\ni=0\n"
-      + "while [ \"$i\" -lt \"$n\" ]; do\n"
-      + "  eval \"f=\\$f_$i\"\n"
-      + "  \"$@\" --reporter json --reporter-option \"output=$out/$i.json\" \"$f\" >\"$out/$i.log\" 2>&1\n"
-      + "  echo \"$?\" >\"$out/$i.code\"\n"
-      + "  i=$((i+1))\n"
-      + "done\n"
 
   """
   The runner, ready to run Mocha's tests. Nothing in it changes from one
@@ -2072,7 +2076,7 @@ type MochajsTest {
   this check reports only its own result from it.
   """
   test(ws: Workspace!, selection: MochajsTestFiles!): Void @check {
-    project.runTests(ws, selection).assertPassed(path, title)
+    project.testResults(ws, selection).assertPassed(path, title)
   }
 }
 
@@ -2101,6 +2105,12 @@ type MochajsTestResults {
   let project: String!
 
   """
+  Why every selected test failed before Mocha ran, or null: results then holds
+  nothing.
+  """
+  let failure: String
+
+  """
   Raise this test's failure, if any. Results are filed by the positions of
   the file and the key in the selection, which every check of the run
   received identically, so titles never become file names.
@@ -2115,9 +2125,13 @@ type MochajsTestResults {
     if (keyIndex == keys.length) {
       raise "Mocha test is outside the selection: " + title
     }
-    let failure = results.file(toString(fileIndex) + "/" + toString(keyIndex)).contents
-    if (failure != "") {
-      raise "Mocha failed in " + project + ": " + failure
+    let message = if (failure != null) {
+      failure ?? ""
+    } else {
+      results.file(toString(fileIndex) + "/" + toString(keyIndex)).contents
+    }
+    if (message != "") {
+      raise "Mocha failed in " + project + ": " + message
     }
     null
   }

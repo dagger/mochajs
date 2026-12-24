@@ -1147,7 +1147,7 @@ type E2E {
   calls do not apply dagger check's filtered view of the collections, so
   selection is only exercised through the CLI.
   """
-  let selectedRun(ws: Workspace!, fixture: Directory!, args: [String!]!): Container! {
+  let selectedRun(ws: Workspace!, fixture: Directory!, args: [String!]!, attempt: String! = ""): Container! {
     container
       .from("alpine:3.23")
       # Test file discovery searches the workspace on the client, with
@@ -1164,6 +1164,9 @@ type E2E {
       .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
       .withNewFile("/work/dagger.toml", "[modules.mochajs]\nsource = \"/source\"\n")
       .withWorkdir("/work")
+      # A finished exec is kept whatever its exit status, so a second session
+      # over the same fixture needs an exec of its own.
+      .withEnvVariable("ATTEMPT", attempt)
       .withExec(
         ["/dev/.dagger/dagger", "check"] + args,
         expect: ReturnType.ANY,
@@ -1262,7 +1265,7 @@ type E2E {
     let runs = mochaRuns(output)
     assert(runs.length == 1, "Mocha ran " + toString(runs.length) + " times for one test")
     let commands = output.split("\n").filter { line =>
-      line.contains("withExec sh /dagger-mocha/timeout.sh") and line.contains("report.json")
+      line.contains("withExec sh /dagger-mocha/run.sh") and line.contains("report.json")
     }
     assert(
       commands.all { line => line.contains("--grep '^(?:(?:suite foo)$)'") and line.contains("test/y.test.js") == false },
@@ -1505,6 +1508,79 @@ type E2E {
   }
 
   """
+  A failing test runs again in the next session, as a rerun of its failed check
+  does, while a project that passed is not run again. Failure messages hold the
+  time their test ran at: two sessions show different times when it ran twice,
+  and the same one when the first session's failure was kept. Checks run one
+  at a time, so only the session's kept result can hold a project's checks to
+  one run.
+
+  Project a has a file that throws as it loads, so its files also run one at a
+  time; b passes; c's failures are too long for the report a failed run prints,
+  which cuts them.
+  """
+  rerunCheck(ws: Workspace!): Void @check {
+    let first = rerunSession(ws, "1")
+    let second = rerunSession(ws, "2")
+    ranAgain(first, second, `a ran at (\d+)`)
+    ranAgain(first, second, `a loaded at (\d+)`)
+    ranAgain(first, second, `c ran at (\d+)`)
+    [first, second].each { output =>
+      [
+        "test/z.test.js failed on its own",
+        "suite c5 failed",
+        "[remaining diagnostics omitted]",
+      ].each { message =>
+        assert(output.contains(message), "missing " + message + ":\n" + output)
+      }
+      assert(output.contains("�") == false, "a character was cut in two:\n" + output)
+    }
+    let ran = mochaRuns(first)
+    assert(ran.length == 3, "Mocha ran " + toString(ran.length) + " times for 3 projects:\n" + first)
+    # The passing project's run is still a span, marked as cached.
+    let again = mochaRuns(second).filter { id =>
+      second.split("\n").any { line =>
+        line.split(":").takeFirst(1).join("").trimSpace == id and line.contains("withExec CACHED")
+      } == false
+    }
+    assert(again.length == 2, "Mocha ran " + toString(again.length) + " times for the 2 failing projects:\n" + second)
+    null
+  }
+
+  let rerunSession(ws: Workspace!, attempt: String!): String! {
+    let result = selectedRun(ws, rerunFixture, ["-j", "1", "--progress=plain", "-vvv"], attempt: attempt)
+    let output = result.stdout + result.stderr
+    assert(result.exitCode != 0, "the failing tests passed:\n" + output)
+    output
+  }
+
+  """
+  The time the pattern captures differs between two sessions, so the second
+  ran the test again.
+  """
+  let ranAgain(first: String!, second: String!, at: Regexp!): Void {
+    let before = first.matchAll(at).takeFirst(1).map { m => m.captures.join("") }.join("")
+    let after = second.matchAll(at).takeFirst(1).map { m => m.captures.join("") }.join("")
+    assert(before != "" and after != "", "a failure's time is missing from a session:\n" + first + second)
+    assert(before != after, "the second session shows the first one's failure, from " + before + ":\n" + second)
+  }
+
+  let rerunFixture: Directory! {
+    let none: [String!]! = []
+    let long = ["c1", "c2", "c3", "c4", "c5"]
+      .map { name => "  it(\"" + name + "\", () => { assert.fail(\"c ran at \" + Date.now() + \" \" + \"é\".repeat(30000)); });\n" }
+      .join("")
+    let a = selectionProject(directory, "a", none, "")
+      .withNewFile("a/test/x.test.js", suiteFile("  it(\"foo\", () => { assert.fail(\"a ran at \" + Date.now()); });\n  it(\"bar\", () => {});\n"))
+      .withNewFile("a/test/y.test.js", suiteFile(passingTests))
+      .withNewFile("a/test/z.test.js", "throw new Error(\"a loaded at \" + Date.now());\n" + suiteFile("  it(\"never\", () => {});\n"))
+    selectionProject(a, "b", ["test/x.test.js"], suiteFile(passingTests))
+      .withNewFile("c/package.json", packageJson("commonjs", "^11.7.5", ""))
+      .withNewFile("c/.mocharc.json", "{\"spec\": \"test/*.test.js\"}\n")
+      .withNewFile("c/test/x.test.js", suiteFile(long + "  it(\"ok\", () => {});\n"))
+  }
+
+  """
   The output of a dagger check run that must pass.
   """
   let selectedOutput(ws: Workspace!, fixture: Directory!, args: [String!]!): String! {
@@ -1523,7 +1599,7 @@ type E2E {
     output
       .split("\n")
       .filter { line =>
-        line.contains("withExec sh /dagger-mocha/timeout.sh")
+        line.contains("withExec sh /dagger-mocha/run.sh")
           and line.contains("output=/dagger-mocha/report.json")
       }
       .map { line => line.split(":").takeFirst(1).join("").trimSpace }

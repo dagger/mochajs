@@ -1147,7 +1147,7 @@ type E2E {
   calls do not apply dagger check's filtered view of the collections, so
   selection is only exercised through the CLI.
   """
-  let selectedRun(ws: Workspace!, fixture: Directory!, args: [String!]!, attempt: String! = ""): Container! {
+  let selectedRun(ws: Workspace!, fixture: Directory!, args: [String!]!, attempt: String! = "", settings: String! = ""): Container! {
     container
       .from("alpine:3.23")
       # Test file discovery searches the workspace on the client, with
@@ -1162,7 +1162,7 @@ type E2E {
       )
       .withDirectory("/work", fixture)
       .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
-      .withNewFile("/work/dagger.toml", "[modules.mochajs]\nsource = \"/source\"\n")
+      .withNewFile("/work/dagger.toml", "[modules.mochajs]\nsource = \"/source\"\n" + settings)
       .withWorkdir("/work")
       # A finished exec is kept whatever its exit status, so a second session
       # over the same fixture needs an exec of its own.
@@ -1508,16 +1508,16 @@ type E2E {
   }
 
   """
-  A failing test runs again in the next session, as a rerun of its failed check
-  does, while a project that passed is not run again. Failure messages hold the
-  time their test ran at: two sessions show different times when it ran twice,
-  and the same one when the first session's failure was kept. Checks run one
-  at a time, so only the session's kept result can hold a project's checks to
-  one run.
+  A failing test, install or build runs again in the next session, as a rerun
+  of its failed check does, while a project that passed is not run again.
+  Failure messages hold the time they were made at: two sessions show different
+  times when the work ran twice, and the same one when the first session's
+  failure was kept. Checks run one at a time, so only the session's kept result
+  can hold a project's checks to one run.
 
   Project a has a file that throws as it loads, so its files also run one at a
   time; b passes; c's failures are too long for the report a failed run prints,
-  which cuts them.
+  which cuts them; d's install fails; e's build fails.
   """
   rerunCheck(ws: Workspace!): Void @check {
     let first = rerunSession(ws, "1")
@@ -1525,11 +1525,17 @@ type E2E {
     ranAgain(first, second, `a ran at (\d+)`)
     ranAgain(first, second, `a loaded at (\d+)`)
     ranAgain(first, second, `c ran at (\d+)`)
+    ranAgain(first, second, `d installed at (\d+)`)
+    ranAgain(first, second, `e built at (\d+)`)
     [first, second].each { output =>
+      ranOnce(output, `d installed at (\d+)`)
+      ranOnce(output, `e built at (\d+)`)
       [
         "test/z.test.js failed on its own",
         "suite c5 failed",
         "[remaining diagnostics omitted]",
+        "install failed (npm install, exit 1)",
+        "build failed (npm run build, exit 1)",
       ].each { message =>
         assert(output.contains(message), "missing " + message + ":\n" + output)
       }
@@ -1547,37 +1553,98 @@ type E2E {
     null
   }
 
+  """
+  The test and list functions raise rather than return results, and keep a
+  failure no more than the checks do: called again, they run Mocha again.
+  """
+  plainRerunCheck: Void @check {
+    let ws = selectionProject(
+      directory,
+      "a",
+      ["test/x.test.js"],
+      "process.stderr.write(\"a loaded at \" + Date.now() + \"\\n\");\nprocess.exit(3);\n",
+    ).asWorkspace
+    let project = mochajs.projects(ws).get(key: "a")
+    let tested = testingFailure(project, ws)
+    ranAgain(tested, testingFailure(project, ws), `a loaded at (\d+)`)
+    let listed = listingFailure(project, ws)
+    ranAgain(listed, listingFailure(project, ws), `a loaded at (\d+)`)
+    null
+  }
+
+  let testingFailure(project: MochajsProject!, ws: Workspace!): String! {
+    {
+      project.test(ws)
+      "passed"
+    } rescue {
+      err: Error => err.message
+    }
+  }
+
+  let listingFailure(project: MochajsProject!, ws: Workspace!): String! {
+    { project.list(ws) } rescue {
+      err: Error => err.message
+    }
+  }
+
   let rerunSession(ws: Workspace!, attempt: String!): String! {
-    let result = selectedRun(ws, rerunFixture, ["-j", "1", "--progress=plain", "-vvv"], attempt: attempt)
+    let result = selectedRun(
+      ws,
+      rerunFixture,
+      ["-j", "1", "--progress=plain", "-vvv"],
+      attempt: attempt,
+      settings: "settings.build = true\n",
+    )
     let output = result.stdout + result.stderr
     assert(result.exitCode != 0, "the failing tests passed:\n" + output)
     output
   }
 
   """
-  The time the pattern captures differs between two sessions, so the second
-  ran the test again.
+  The time the pattern captures differs between two outputs, so the second ran
+  the work again.
   """
   let ranAgain(first: String!, second: String!, at: Regexp!): Void {
     let before = first.matchAll(at).takeFirst(1).map { m => m.captures.join("") }.join("")
     let after = second.matchAll(at).takeFirst(1).map { m => m.captures.join("") }.join("")
-    assert(before != "" and after != "", "a failure's time is missing from a session:\n" + first + second)
-    assert(before != after, "the second session shows the first one's failure, from " + before + ":\n" + second)
+    assert(before != "" and after != "", "a failure's time is missing:\n" + first + second)
+    assert(before != after, "the second run shows the first one's failure, from " + before + ":\n" + second)
+  }
+
+  """
+  Every time the pattern captures in output is the same, so the work ran once.
+  """
+  let ranOnce(output: String!, at: Regexp!): Void {
+    let times = output.matchAll(at).map { m => m.captures.join("") }.uniq
+    assert(times.length == 1, "it ran " + toString(times.length) + " times:\n" + output)
   }
 
   let rerunFixture: Directory! {
     let none: [String!]! = []
+    let built = packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"build\": \"true\"}")
     let long = ["c1", "c2", "c3", "c4", "c5"]
       .map { name => "  it(\"" + name + "\", () => { assert.fail(\"c ran at \" + Date.now() + \" \" + \"é\".repeat(30000)); });\n" }
       .join("")
     let a = selectionProject(directory, "a", none, "")
+      .withNewFile("a/package.json", built)
       .withNewFile("a/test/x.test.js", suiteFile("  it(\"foo\", () => { assert.fail(\"a ran at \" + Date.now()); });\n  it(\"bar\", () => {});\n"))
       .withNewFile("a/test/y.test.js", suiteFile(passingTests))
       .withNewFile("a/test/z.test.js", "throw new Error(\"a loaded at \" + Date.now());\n" + suiteFile("  it(\"never\", () => {});\n"))
-    selectionProject(a, "b", ["test/x.test.js"], suiteFile(passingTests))
-      .withNewFile("c/package.json", packageJson("commonjs", "^11.7.5", ""))
-      .withNewFile("c/.mocharc.json", "{\"spec\": \"test/*.test.js\"}\n")
+    let b = selectionProject(a, "b", ["test/x.test.js"], suiteFile(passingTests))
+      .withNewFile("b/package.json", built)
+    let c = selectionProject(b, "c", none, "")
+      .withNewFile("c/package.json", built)
       .withNewFile("c/test/x.test.js", suiteFile(long + "  it(\"ok\", () => {});\n"))
+    let d = selectionProject(c, "d", ["test/x.test.js"], suiteFile(passingTests))
+      .withNewFile(
+        "d/package.json",
+        packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"preinstall\": \"echo d installed at $(node -p 'Date.now()'); exit 1\"}"),
+      )
+    selectionProject(d, "e", ["test/x.test.js"], suiteFile(passingTests))
+      .withNewFile(
+        "e/package.json",
+        packageJson("commonjs", "^11.7.5", ", \"scripts\": {\"build\": \"echo e built at $(node -p 'Date.now()'); exit 1\"}"),
+      )
   }
 
   """

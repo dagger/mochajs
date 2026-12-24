@@ -58,18 +58,19 @@ its own `--grep`, it folds that filter in and drops it from the command line,
 since Mocha takes only one. A `/pattern/flags` form loses its flags, and a
 pattern Go's regexp cannot compile leaves the keys unfiltered.
 
-Results are cached by content, like any Dagger operation: an unchanged
-project reuses its last run. Logs and test spans belong to the check that
-started the shared run; the other checks share its result. Failure messages
-keep the last 32 KiB of each stream.
+Dagger caches a run whose tests pass by its content, like any operation: an
+unchanged project reuses it, in this session and in later ones. A run with a
+failing test is not cached, and neither is a failed install or build, so asking
+again, as a CI rerun or a second `dagger check` does, runs it again. A rerun
+runs the project's whole Mocha run again, not only the tests that failed. In a
+workspace read from a Git ref, a check that passed can stay cached even though
+another test of its run failed, so a rerun reports it as passed again.
 
-A failed install or Mocha run is cached too: the module reads their exit code
-rather than letting them fail, so it can report the command and the end of
-its output. A failure caused by something transient, such as a registry blip
-or a saturated machine, then replays identically on every later run and reads
-like a deterministic one. When a failure looks wrong, drop the cache and run
-again with `dagger -m core api call engine local-cache prune`; running fewer
-checks at once (`dagger check -j 4`) avoids the saturation.
+Within a session the checks of a project share one run, passed or failed. Logs
+and test spans belong to the check that started it; the other checks share its
+result. A failure message keeps the last 32 KiB of each stream, and when the
+failures of a run add up to more than 90 KiB, each is cut so that all fit, and
+says so.
 
 The module registers an OpenTelemetry hook, so suites and individual tests
 appear as spans in the Dagger TUI and Dagger Cloud without changing the

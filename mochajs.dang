@@ -551,7 +551,8 @@ type Mochajs {
 
   """
   The pinned image the module's own helpers run in, never the project's: it
-  builds the instrumentation and runs the report indexer.
+  builds the instrumentation, and writes a failed run's results again with the
+  report indexer, which also runs in the Mocha exec, on the project's Node.
   """
   let helperImage: String! = "oven/bun:1.3.0-alpine@sha256:37e6b1cbe053939bccf6ae4507977ed957eaa6e7f275670b72ad6348e0d2c11f"
 
@@ -729,7 +730,7 @@ type MochajsProject {
   let forbidsOnly(ws: Workspace!): Boolean! {
     let text = configText(ws) ?? ""
     let configured = { (YAML.decode(text) :: {{forbidOnly: Boolean}}!).forbidOnly ?? false } rescue {
-      err: Error => false
+      err: Error! => false
     }
     tool.flags.contains("--forbid-only") or configured
   }
@@ -748,7 +749,7 @@ type MochajsProject {
     } else {
       let text = configText(ws) ?? ""
       let configured = { (YAML.decode(text) :: {{ui: String}}!).ui ?? "" } rescue {
-        err: Error => ""
+        err: Error! => ""
       }
       if (configured == "") { "bdd" } else { configured }
     }
@@ -778,9 +779,9 @@ type MochajsProject {
   """
   let userFilter(ws: Workspace!): {{grep: String!, fgrep: String!, invert: Boolean!}}! {
     let text = configText(ws) ?? ""
-    let configGrep = { (YAML.decode(text) :: {{grep: String}}!).grep ?? "" } rescue { err: Error => "" }
-    let configFgrep = { (YAML.decode(text) :: {{fgrep: String}}!).fgrep ?? "" } rescue { err: Error => "" }
-    let configInvert = { (YAML.decode(text) :: {{invert: Boolean}}!).invert ?? false } rescue { err: Error => false }
+    let configGrep = { (YAML.decode(text) :: {{grep: String}}!).grep ?? "" } rescue { err: Error! => "" }
+    let configFgrep = { (YAML.decode(text) :: {{fgrep: String}}!).fgrep ?? "" } rescue { err: Error! => "" }
+    let configInvert = { (YAML.decode(text) :: {{invert: Boolean}}!).invert ?? false } rescue { err: Error! => false }
     let flagGrep = flagValue(["--grep", "-g"])
     let flagFgrep = flagValue(["--fgrep", "-f"])
     let anyFlag = flagGrep != "" or flagFgrep != ""
@@ -803,7 +804,7 @@ type MochajsProject {
       title.contains(filter.fgrep)
     } else if (filter.grep != "") {
       { title.containsMatch(Regexp(filter.grep)) } rescue {
-        err: Error => filter.invert == false
+        err: Error! => filter.invert == false
       }
     } else {
       true
@@ -890,18 +891,18 @@ type MochajsProject {
       null
     } else if (name.hasSuffix(".yaml") or name.hasSuffix(".yml")) {
       { YAML.decode(text ?? "") :: {{}}!; null } rescue {
-        err: Error => "cannot read " + tool.join(path, name) + ": " + err.message
+        err: Error! => "cannot read " + tool.join(path, name) + ": " + err.message
       }
     } else {
       { JSON.decode(text ?? "") :: {{}}!; null } rescue {
-        err: Error => "cannot read " + tool.join(path, name) + ": " + err.message
+        err: Error! => "cannot read " + tool.join(path, name) + ": " + err.message
       }
     }
     if (config != null) {
       config
     } else {
       { testFilePaths(ws); null } rescue {
-        err: Error => "cannot search " + path + " for test files: " + err.message
+        err: Error! => "cannot search " + path + " for test files: " + err.message
       }
     }
   }
@@ -923,8 +924,9 @@ type MochajsProject {
   function: listing checks never calls it.
   """
   list(ws: Workspace!): String! {
-    let ran = dryRun(ws, [])
-    let failure = toolFailure(ran, "mocha --dry-run")
+    let command = mocha(ws, ["--dry-run"] + tool.flags)
+    let ran = dryRun(ws, command)
+    let failure = stepFailure(ran, command, "mocha --dry-run")
     if (failure != null) {
       raise "Mocha failed in " + path + ": " + (failure ?? "")
     }
@@ -961,10 +963,16 @@ type MochajsProject {
   """
   let testFailure(ws: Workspace!, files: [String!]!, grep: String!): String {
     {
-      let install = installFailure(ws)
-      if (install != null) { install } else { toolFailure(testExec(ws, files, grep), "mocha") }
+      let setup = setupFailure(ws)
+      if (setup != null) {
+        setup
+      } else {
+        let empty: [String!]! = []
+        let command = mocha(ws, mochaArgs(files, grep, empty))
+        stepFailure(testExec(ws, grep, command), command, "mocha")
+      }
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -981,16 +989,12 @@ type MochajsProject {
   }
 
   """
-  Container that has run this project's tests: the whole project, as its own
-  Mocha config selects them, when files is empty, else only the named files.
+  Container that runs this project's tests with command. A run that fails is a
+  failed exec, which the engine does not keep, so the next session runs it
+  again.
   """
-  let testExec(ws: Workspace!, files: [String!]!, grep: String!): Container! {
-    let empty: [String!]! = []
-    testEnv(ws, grep).withExec(
-      mocha(ws, mochaArgs(files, grep, empty)),
-      daggerInDaggerNewSession: true,
-      expect: ReturnType.ANY,
-    )
+  let testExec(ws: Workspace!, grep: String!, command: [String!]!): Container! {
+    testEnv(ws, grep).withExec(command, daggerInDaggerNewSession: true)
   }
 
   """
@@ -1014,22 +1018,45 @@ type MochajsProject {
   }
 
   """
-  Where the shared run writes Mocha's report and output, and where the run
-  that takes each file alone writes its own.
+  Where the shared run writes Mocha's report and output, and where the indexer,
+  which runs after it in the same exec, writes the results. printedPath takes
+  what the exec prints.
   """
+  let sharedDir: String! = "/dagger-mocha"
   let reportPath: String! = "/dagger-mocha/report.json"
-  let stdoutPath: String! = "/dagger-mocha/stdout.log"
-  let stderrPath: String! = "/dagger-mocha/stderr.log"
-  let eachScriptPath: String! = "/dagger-mocha/each.sh"
-  let eachPath: String! = "/dagger-mocha/each"
+  let indexerPath: String! = "/dagger-mocha/report-indexer.cjs"
+  let runScriptPath: String! = "/dagger-mocha/run.sh"
+  let runConfigPath: String! = "/dagger-mocha/run.json"
+  let resultsPath: String! = "/dagger-mocha/results"
+  let printedPath: String! = "/dagger-mocha/printed.json"
 
   """
-  One Mocha run and report shared by every selected test file of this
-  project. Everything here depends only on the workspace and the selection,
-  never on the check asking, so every check of the project builds the same
-  command and Dagger runs it once.
+  Runs the Mocha command it is given, with its output to files, and then the
+  report indexer on what it left, whose exit status is the script's: 0 only
+  when every selected test passed. The indexer runs without the
+  instrumentation, which NODE_OPTIONS preloads, and gives it back to the Mocha
+  runs it starts itself.
   """
-  let runTests(ws: Workspace!, selection: MochajsTestFiles!): MochajsTestResults! {
+  let runScript: String! =
+    "\"$@\" >/dagger-mocha/stdout.log 2>/dagger-mocha/stderr.log\n"
+      + "code=$?\n"
+      + "DAGGER_MOCHA_NODE_OPTIONS=\"$NODE_OPTIONS\" NODE_OPTIONS= "
+      + "node /dagger-mocha/report-indexer.cjs run /dagger-mocha/run.json \"$code\"\n"
+
+  """
+  The results of the selected tests of this project, from one Mocha run that
+  every check of the project shares: the checks make the same call, and the
+  session keeps its result. A public function, as only a call through the
+  engine is kept.
+
+  Scoped to the session because a run with a failing test is not: its exec
+  fails, which the engine does not keep, and these results are read back from
+  what it printed. Kept past the session, they would replay the failure. A
+  failure of Mocha, of the install or of the build is returned, not raised: a
+  raised call is not kept even within the session, so each check would run it
+  again.
+  """
+  testResults(ws: Workspace!, selection: MochajsTestFiles!): MochajsTestResults! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     if (selection.discoveryError != null) {
       raise "Mocha failed in " + path + ": " + (selection.discoveryError ?? "")
     }
@@ -1050,9 +1077,9 @@ type MochajsProject {
     if (selected.length == 0) {
       raise "no tests selected in Mocha project " + path
     }
-    let install = installFailure(ws)
-    if (install != null) {
-      raise "Mocha failed in " + path + ": " + (install ?? "")
+    let setup = setupFailure(ws)
+    if (setup != null) {
+      return MochajsTestResults(results: directory, failure: setup, selections: selected, project: path)
     }
     let empty: [String!]! = []
     let narrowedTests = discovered.any { s => s.narrowed }
@@ -1061,92 +1088,74 @@ type MochajsProject {
     let whole = selection.narrowed == false and narrowedTests == false
     let files = selected.map { s => s.file }
     let named = if (whole) { empty } else { files }
-    # Every check of the project evaluates this, so titles are only gathered
-    # for the run that needs them.
     let grep = if (narrowedTests) { grepFor(ws, selected) } else { "" }
-    let executed = testEnv(ws, grep).withExec(
-      mocha(ws, mochaArgs(named, grep, ["--reporter", "json", "--reporter-option", "output=" + reportPath])),
-      daggerInDaggerNewSession: true,
-      # Failing tests exit non-zero and the report is read afterwards, so a
-      # run that failed for another reason, such as a saturated machine, is
-      # cached too and replays until the cache is pruned.
-      expect: ReturnType.ANY,
-      redirectStdout: stdoutPath,
-      redirectStderr: stderrPath,
-    )
-    let code = executed.exitCode
-    let shared = executed
-      .directory("/dagger-mocha")
-      .filter(include: ["report.json", "stdout.log", "stderr.log"])
-    # A .only in any file of the run leaves Mocha's other tests out, and
-    # Mocha passes the run; under forbidOnly, Mocha fails it instead.
-    let only = forbidsOnly(ws) == false
-    let first = index(selected, shared, code, "shared", only)
-    # Mocha loads every file before it runs one, so a file that throws while
-    # loading stops the whole run with no report. Only then, run each
-    # selected file alone, in one more shared run, so the file that broke
-    # fails and the others report their own tests.
-    let results = if (first.glob("aborted").length == 0) {
-      first
-    } else {
-      let each = testEnv(ws, grep)
-        .withNewFile(eachScriptPath, eachScript)
-        .withExec(
-          ["sh", eachScriptPath, eachPath] + files + ["--"] + mocha(ws, filesArgs(grep)),
-          daggerInDaggerNewSession: true,
-          expect: ReturnType.ANY,
-        )
-      index(selected, shared.withDirectory("each", each.directory(eachPath)), code, "each", only)
+    let command = ["sh", runScriptPath]
+      + mocha(ws, mochaArgs(named, grep, ["--reporter", "json", "--reporter-option", "output=" + reportPath]))
+    let selections = selected.map { s => {{file: s.file, keys: s.keys, statics: s.statics, only: s.only}} }
+    let config = JSON.encode({{
+      dir: sharedDir,
+      selections: selections,
+      # A .only in any file of the run leaves Mocha's other tests out, and
+      # Mocha passes the run; under forbidOnly, Mocha fails it instead.
+      onlyAllowed: forbidsOnly(ws) == false,
+      prefix: tool.containerPath(path) + "/",
+      timeoutHeader: timeoutFailure("mocha"),
+      # Mocha loads every file before it runs one, so a file that throws while
+      # loading stops the whole run with no report. Only then, the indexer
+      # runs each selected file alone with this, so the file that broke fails
+      # and the others report their own tests.
+      eachCommand: mocha(ws, filesArgs(grep)),
+    }})
+    # The exec fails when a selected test does, and the engine keeps no failed
+    # exec, so the next session runs Mocha again. What it prints is the indexer's
+    # report of the failures, which is not logged: it is redirected.
+    let ran = testEnv(ws, grep)
+      .withFile(indexerPath, tool.reportIndexer)
+      .withNewFile(runScriptPath, runScript)
+      .withNewFile(runConfigPath, config)
+      .withExec(command, daggerInDaggerNewSession: true, redirectStdout: printedPath)
+    let results = {
+      ran.directory(resultsPath).sync
+    } rescue {
+      err: GraphQLError! => {
+        let failed = execError(err, command)
+        if (failed == null) {
+          raise err
+        }
+        rebuiltResults(JSON.encode(selections), failed!.exitCode, failed!.stdout, failed!.stderr)
+      }
     }
-    MochajsTestResults(results: results, selections: selected, project: path)
+    MochajsTestResults(results: results, failure: null, selections: selected, project: path)
   }
 
   """
-  One result per selected test, by the positions of its file and its key in
-  the selection, written by the
-  report indexer in its own pinned image from the run's report and output.
+  The exit code and output of a failed exec, when err is the failure of an exec
+  of command, else null.
   """
-  let index(selected: [MochajsTestSelection!]!, inputs: Directory!, code: Int!, mode: String!, onlyAllowed: Boolean!): Directory! {
-    let header = if (code == 124) {
-      timeoutFailure("mocha")
+  let execError(err: GraphQLError!, command: [String!]!): {{exitCode: Int!, stdout: String!, stderr: String!}} {
+    let ext = JSON.decode(err.extensions) :: {{_type: String, cmd: [String!], exitCode: Int, stdout: String, stderr: String}}!
+    if (ext._type != "EXEC_ERROR" or ext.cmd != command) {
+      null
     } else {
-      "mocha failed (exit " + toString(code) + ")"
+      {{exitCode: ext.exitCode!, stdout: ext.stdout ?? "", stderr: ext.stderr ?? ""}}
     }
+  }
+
+  """
+  The results of a failed run, from what its exec printed: its files were lost
+  with it. One exec of the report indexer, in its pinned image, writes them
+  again, a file for each test by position, whatever the number of tests.
+  """
+  let rebuiltResults(selections: String!, exitCode: Int!, printed: String!, stderr: String!): Directory! {
+    let config = JSON.encode({{out: "/out", exitCode: exitCode, printed: printed, stderr: stderr}})
     container
       .from(tool.helperImage)
       .withFile("/usr/local/lib/report-indexer.cjs", tool.reportIndexer)
-      .withDirectory("/in", inputs)
-      .withNewFile(
-        "/in/selection.json",
-        JSON.encode(selected.map { s => {{file: s.file, keys: s.keys, statics: s.statics, only: s.only}} }),
-      )
-      .withExec([
-        "bun", "/usr/local/lib/report-indexer.cjs",
-        "--mode", mode,
-        "--only-allowed", if (onlyAllowed) { "true" } else { "false" },
-        "--in", "/in",
-        "--exit-code", toString(code),
-        "--header", header,
-        "--prefix", tool.containerPath(path) + "/",
-        "--out", "/out",
-      ])
+      .withNewFile("/in/selections.json", selections)
+      .withNewFile("/in/rebuild.json", config)
+      .withExec(["bun", "/usr/local/lib/report-indexer.cjs", "rebuild", "/in/rebuild.json", "/in/selections.json"])
       .directory("/out")
   }
-
-  """
-  Run each test file named before "--" alone with the command after it,
-  writing <dir>/<position>.json, .log and .code for each.
-  """
-  let eachScript: String! =
-    "out=$1\nshift\nn=0\n"
-      + "while [ \"$1\" != \"--\" ]; do eval \"f_$n=\\$1\"; n=$((n+1)); shift; done\n"
-      + "shift\nmkdir -p \"$out\"\ni=0\n"
-      + "while [ \"$i\" -lt \"$n\" ]; do\n"
-      + "  eval \"f=\\$f_$i\"\n"
-      + "  \"$@\" --reporter json --reporter-option \"output=$out/$i.json\" \"$f\" >\"$out/$i.log\" 2>&1\n"
-      + "  echo \"$?\" >\"$out/$i.code\"\n"
-      + "  i=$((i+1))\n"
-      + "done\n"
 
   """
   The runner, ready to run Mocha's tests. Nothing in it changes from one
@@ -1180,20 +1189,36 @@ type MochajsProject {
   }
 
   """
-  Why a Mocha run failed, with the end of its output, or null.
+  Why the exec of command in ran failed, with the end of its output, or null.
   """
-  let toolFailure(ran: Container!, step: String!): String {
-    let code = ran.exitCode
-    if (code == 0) {
+  let stepFailure(ran: Container!, command: [String!]!, step: String!): String {
+    {
+      ran.sync
       null
-    } else if (code == 127) {
-      ran.stderr.trim(" \n")
-    } else if (code == 124) {
-      timeoutFailure(step)
-    } else {
-      let output = (ran.stdout.trim(" \n") + "\n" + ran.stderr.trim(" \n")).trim(" \n")
-      step + " failed (exit " + toString(code) + "):\n" + output.split("\n").takeLast(15).join("\n")
+    } rescue {
+      err: GraphQLError! => {
+        let failed = execError(err, command)
+        if (failed == null) {
+          raise err
+        }
+        let code = failed!.exitCode
+        if (code == 127) {
+          failed!.stderr.trim(" \n")
+        } else if (code == 124) {
+          timeoutFailure(step)
+        } else {
+          step + " failed (exit " + toString(code) + "):\n" + lastLines(failed!.stdout, failed!.stderr)
+        }
+      }
     }
+  }
+
+  """
+  The last lines of what a command printed.
+  """
+  let lastLines(stdout: String!, stderr: String!): String! {
+    let output = (stdout.trim(" \n") + "\n" + stderr.trim(" \n")).trim(" \n")
+    output.split("\n").takeLast(15).join("\n")
   }
 
   """
@@ -1350,7 +1375,7 @@ type MochajsProject {
       tool.packageManager
     } else {
       let text = { ws.file("/" + tool.join(root, "package.json")).contents } rescue {
-        err: Error => ""
+        err: Error! => ""
       }
       let declared = if (text.contains("\"packageManager\"")) {
         text.replaceMatches(`(?s)^.*"packageManager"\s*:\s*"([a-zA-Z]+)@.*$`, with: "$1")
@@ -1448,7 +1473,7 @@ type MochajsProject {
     let none: [String!]! = []
     let rel = tool.relativeTo(root, path)
     let settings = ["/" + tool.join(root, ".npmrc"), "/" + tool.join(root, "pnpm-workspace.yaml")]
-      .map { file => { ws.file(file).contents } rescue { err: Error => "" } }
+      .map { file => { ws.file(file).contents } rescue { err: Error! => "" } }
       .join("\n")
     # shamefully-hoist, node-linker=hoisted and the like, in either file and
     # either spelling, let a package require what it does not declare.
@@ -1495,7 +1520,7 @@ type MochajsProject {
   The name a package.json states, or "" when it states none or is not JSON.
   """
   let packageName(text: String!): String! {
-    { (JSON.decode(text) :: {{name: String}}!).name ?? "" } rescue { err: Error => "" }
+    { (JSON.decode(text) :: {{name: String}}!).name ?? "" } rescue { err: Error! => "" }
   }
 
   """
@@ -1545,7 +1570,7 @@ type MochajsProject {
         .filter { f => f != "" and f != "." }
       if (paths.contains("") or paths.contains(".")) { null } else { (paths + bins).uniq }
     } rescue {
-      err: Error => null
+      err: Error! => null
     }
   }
 
@@ -1567,8 +1592,9 @@ type MochajsProject {
   }
 
   """
-  The install root with its dependencies installed. The install may have
-  failed: read exitCode.
+  The install root with its dependencies installed. A failed install is a
+  failed exec, which the engine does not keep, so the next session installs
+  again; setupFailure says why it failed.
   """
   let installed(ws: Workspace!, root: String!): Container! {
     tool
@@ -1579,30 +1605,40 @@ type MochajsProject {
         "YARN_ENABLE_IMMUTABLE_INSTALLS",
         if (has(ws, root, "yarn.lock")) { "true" } else { "false" },
       )
-      # ANY so installFailure can quote the command and its output. The trade:
-      # a failed install is a successful exec, so it is cached and a transient
-      # failure replays until the cache is pruned. A strict exec plus an ANY
-      # one for the message would not help: expect is part of the cache key,
-      # so every successful install would run twice.
-      .withExec(installCommand(ws, root), expect: ReturnType.ANY)
+      .withExec(installCommand(ws, root))
+  }
+
+  let buildCommand(ws: Workspace!, root: String!): [String!]! {
+    [packageManager(ws, root), "run", "build"]
   }
 
   """
-  Why installing dependencies failed, with the end of its output, or null.
+  Why installing dependencies or the build failed, with the end of its output,
+  or null.
   """
-  let installFailure(ws: Workspace!): String {
-    let root = installRoot(ws)
-    if (root == null) {
+  let setupFailure(ws: Workspace!): String {
+    {
+      runnerBase(ws).sync
       null
-    } else {
-      let ran = installed(ws, root ?? ".")
-      let code = ran.exitCode
-      if (code == 0) {
-        null
-      } else {
-        let output = (ran.stdout.trim(" \n") + "\n" + ran.stderr.trim(" \n")).trim(" \n")
-        "install failed (" + installCommand(ws, root ?? ".").join(" ") + ", exit " + toString(code)
-          + "):\n" + output.split("\n").takeLast(15).join("\n")
+    } rescue {
+      err: GraphQLError! => {
+        let root = installRoot(ws)
+        if (root == null) {
+          raise err
+        }
+        let install = installCommand(ws, root ?? ".")
+        let build = buildCommand(ws, root ?? ".")
+        let installError = execError(err, install)
+        let buildError = execError(err, build)
+        if (installError != null) {
+          "install failed (" + install.join(" ") + ", exit " + toString(installError!.exitCode) + "):\n"
+            + lastLines(installError!.stdout, installError!.stderr)
+        } else if (buildError != null) {
+          "build failed (" + build.join(" ") + ", exit " + toString(buildError!.exitCode) + "):\n"
+            + lastLines(buildError!.stdout, buildError!.stderr)
+        } else {
+          raise err
+        }
       }
     }
   }
@@ -1649,17 +1685,7 @@ type MochajsProject {
     }
     let workdir = configured.withWorkdir(tool.containerPath(path))
     let built = if (tool.build and root != null) {
-      let ran = workdir.withExec(
-        [packageManager(ws, root ?? "."), "run", "build"],
-        expect: ReturnType.ANY,
-      )
-      let code = ran.exitCode
-      if (code != 0) {
-        let output = (ran.stdout.trim(" \n") + "\n" + ran.stderr.trim(" \n")).trim(" \n")
-        raise "build failed (" + packageManager(ws, root ?? ".") + " run build, exit "
-          + toString(code) + "):\n" + output.split("\n").takeLast(15).join("\n")
-      }
-      ran
+      workdir.withExec(buildCommand(ws, root ?? "."))
     } else {
       workdir
     }
@@ -1670,18 +1696,16 @@ type MochajsProject {
   }
 
   """
-  Container that has listed, without running them, the tests the project's
-  own Mocha config selects. The run may have failed: read exitCode.
+  Container that lists with command, without running them, the tests the
+  project's own Mocha config selects. It raises when the install or the build
+  failed.
   """
-  let dryRun(ws: Workspace!, args: [String!]!): Container! {
-    let install = installFailure(ws)
-    if (install != null) {
-      raise "Mocha failed in " + path + ": " + (install ?? "")
+  let dryRun(ws: Workspace!, command: [String!]!): Container! {
+    let setup = setupFailure(ws)
+    if (setup != null) {
+      raise "Mocha failed in " + path + ": " + (setup ?? "")
     }
-    runnerBase(ws).withExec(
-      mocha(ws, ["--dry-run"] + tool.flags + args),
-      expect: ReturnType.ANY,
-    )
+    runnerBase(ws).withExec(command)
   }
 
   # Test files are found with ripgrep searches over the project, rather than
@@ -1823,11 +1847,11 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{spec: [String!]}}!
       config.spec
     } rescue {
-      err: Error => {
+      err: Error! => {
         let config = YAML.decode(text) :: {{spec: String}}!
         if (config.spec == null) { null } else { [config.spec ?? ""] }
       } rescue {
-        err: Error => null
+        err: Error! => null
       }
     }
   }
@@ -1841,11 +1865,11 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{extension: [String!]}}!
       config.extension
     } rescue {
-      err: Error => {
+      err: Error! => {
         let config = YAML.decode(text) :: {{extension: String}}!
         if (config.extension == null) { null } else { [config.extension ?? ""] }
       } rescue {
-        err: Error => null
+        err: Error! => null
       }
     }
   }
@@ -1859,11 +1883,11 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{ignore: [String!]}}!
       config.ignore
     } rescue {
-      err: Error => {
+      err: Error! => {
         let config = YAML.decode(text) :: {{ignore: String}}!
         if (config.ignore == null) { null } else { [config.ignore ?? ""] }
       } rescue {
-        err: Error => null
+        err: Error! => null
       }
     }
   }
@@ -1876,7 +1900,7 @@ type MochajsProject {
       let config = YAML.decode(text) :: {{recursive: Boolean}}!
       config.recursive ?? false
     } rescue {
-      err: Error => false
+      err: Error! => false
     }
   }
 }
@@ -2072,7 +2096,7 @@ type MochajsTest {
   this check reports only its own result from it.
   """
   test(ws: Workspace!, selection: MochajsTestFiles!): Void @check {
-    project.runTests(ws, selection).assertPassed(path, title)
+    project.testResults(ws, selection).assertPassed(path, title)
   }
 }
 
@@ -2101,6 +2125,12 @@ type MochajsTestResults {
   let project: String!
 
   """
+  Why every selected test failed before Mocha ran, or null: results then holds
+  nothing.
+  """
+  let failure: String
+
+  """
   Raise this test's failure, if any. Results are filed by the positions of
   the file and the key in the selection, which every check of the run
   received identically, so titles never become file names.
@@ -2115,9 +2145,13 @@ type MochajsTestResults {
     if (keyIndex == keys.length) {
       raise "Mocha test is outside the selection: " + title
     }
-    let failure = results.file(toString(fileIndex) + "/" + toString(keyIndex)).contents
-    if (failure != "") {
-      raise "Mocha failed in " + project + ": " + failure
+    let message = if (failure != null) {
+      failure ?? ""
+    } else {
+      results.file(toString(fileIndex) + "/" + toString(keyIndex)).contents
+    }
+    if (message != "") {
+      raise "Mocha failed in " + project + ": " + message
     }
     null
   }
